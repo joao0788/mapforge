@@ -20,7 +20,7 @@ jobs:
         with:
           gradle-version: '8.7'
       - name: Decodificar ícones (base64)
-        run: ./scripts-decodificar-icones.sh
+        run: bash ./scripts-decodificar-icones.sh
       - name: Compilar APK
         working-directory: android
         run: gradle assembleDebug --no-daemon
