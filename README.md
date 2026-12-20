@@ -22,12 +22,28 @@ instanciados sobre o terreno.
   vértice, luz direcional + ambiente, névoa, céu procedural em
   shader com hora do dia (sol, lua, estrelas, nuvens), água com
   shader animado, partículas de chuva/neve.
+- **Gerador de terreno (v1.1.0)** — presets **Ilha, Montanhas, Vale
+  e Planície** com ruído fBm determinístico por seed (a seed aparece
+  no painel e muda a cada geração), pintura automática por
+  altura/inclinação (areia na margem, grama/floresta, rocha na
+  encosta, neve no topo) e nível de água coerente com o preset.
+  Desfazer volta ao terreno anterior.
 - **Terreno heightmap** — pincel esculpir (levantar, abaixar,
-  suavizar, achatar) com tamanho/força e anel de prévia; pintura de
-  22 materiais por categoria (grama, areia, terra, pedra, rocha,
-  neve, gelo, lama, cascalho, concreto, asfalto, tijolo, madeira,
-  metal, telha, lava, água rasa, cristal, neon...) arrastando o
-  dedo; preencher tudo; desfazer/refazer.
+  suavizar, achatar e **platô** em degraus) com tamanho, força,
+  **suavidade da borda** e forma **circular ou quadrada**; pintura de
+  22 materiais por categoria arrastando o dedo; modo **Caminho** que
+  pinta e nivela o terreno sob o pincel (estrada/trilha); preencher
+  tudo; desfazer/refazer.
+- **Espalhar natureza (v1.1.0)** — scatter de árvores, pinheiros,
+  pedras ou misto ao redor da câmera, com quantidade e raio
+  ajustáveis, rotação/escala aleatórias, respeitando altura do
+  terreno, água e encostas fortes; botão para limpar os espalhados.
+- **Interface responsiva (v1.1.0)** — UI em unidades lógicas
+  (base 720p) escalada pela altura da tela; **abas laterais
+  redimensionáveis arrastando a borda** (alça azul com pegada),
+  recolhíveis pelo botão `<<`/`>>` do cabeçalho e reabertas pela
+  aba lateral; textos truncados com `..` em vez de vazar dos
+  painéis; alvos de toque maiores.
 - **Texturas** — procedurais geradas em código para cada material +
   importar PNG/JPG do aparelho e aplicar a objetos e ao chão, com
   repetição ajustável.
@@ -93,7 +109,7 @@ gradle assembleDebug
 
 ```bash
 ./build.sh
-# APK em build/manual/mapforge-v1.0.0.apk
+# APK em build/manual/mapforge-v1.1.0.apk
 ```
 
 **Testes de lógica no PC:**
@@ -103,10 +119,12 @@ g++ -std=c++17 -O2 -o /tmp/mapforge_tests tests/host_tests.cpp
 /tmp/mapforge_tests
 ```
 
-## Limitações conhecidas (v1.0.0)
+## Limitações conhecidas (v1.1.0)
 
-- Não testado em aparelho físico ainda — gestos, toque e
-  desempenho dependem do teste no celular.
+- A v1.0.1 foi testada no celular do Joao (UI renderizando, terreno
+  esculpido e objeto selecionado no print); a v1.1.0 ainda depende
+  do reteste dele para confirmar arrasto das abas, gerador e
+  scatter no aparelho.
 - GLB lê a primeira malha (sem animações/materiais PBR completos).
 - No Lua exportado, o terreno vira blocos aproximados e assets
   importados/texturas de imagem viram marcadores para substituir.

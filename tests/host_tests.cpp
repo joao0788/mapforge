@@ -5,6 +5,7 @@
 #include "../editor/Export.h"
 #include <cstdio>
 #include <cmath>
+#include <algorithm>
 
 static int falhas = 0;
 #define CHECK(cond, nome) do { \
@@ -89,6 +90,55 @@ int main() {
     auto png = codificarPng(px, 4, 4);
     CHECK(png.size() > 8 && png[0] == 137 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G',
           "codificador PNG gera cabecalho valido");
+
+    // Gerador de presets: ilha tem centro alto e borda submersa; deterministico
+    {
+        MapData m2; Terrain t2; t2.mapa = &m2;
+        m2.alturas.assign(m2.terrenoN * m2.terrenoN, 0);
+        m2.pintura.assign(m2.pinturaN * m2.pinturaN * 4, 255);
+        float agua = t2.gerarPreset(0, 42);
+        CHECK(t2.alturaEm(0, 0) > agua + 2, "gerador Ilha: centro acima da agua");
+        CHECK(t2.alturaEm(-60, -60) < agua, "gerador Ilha: canto submerso");
+        std::vector<float> copia = m2.alturas;
+        t2.gerarPreset(0, 42);
+        CHECK(copia == m2.alturas, "gerador deterministico pela seed");
+        t2.gerarPreset(0, 99);
+        CHECK(copia != m2.alturas, "seed diferente gera terreno diferente");
+        float aguaMont = t2.gerarPreset(1, 7);
+        float maxH = *std::max_element(m2.alturas.begin(), m2.alturas.end());
+        CHECK(maxH > 16, "gerador Montanhas: picos altos");
+        (void)aguaMont;
+        t2.gerarPreset(2, 7);
+        CHECK(t2.alturaEm(0, -50) < t2.alturaEm(-55, -50), "gerador Vale: fundo mais baixo que a parede");
+        t2.gerarPreset(3, 7);
+        float maxP = *std::max_element(m2.alturas.begin(), m2.alturas.end());
+        float minP = *std::min_element(m2.alturas.begin(), m2.alturas.end());
+        CHECK(maxP - minP < 9, "gerador Planicie: relevo suave");
+        // pintura automatica rodou (nem tudo branco)
+        bool pintou = false;
+        for (size_t i = 0; i + 2 < m2.pintura.size(); i += 4)
+            if (m2.pintura[i] != 255 || m2.pintura[i+1] != 255) { pintou = true; break; }
+        CHECK(pintou, "pintura automatica preenche o mapa");
+    }
+    // Pincel quadrado/plato/caminho
+    {
+        MapData m3; Terrain t3; t3.mapa = &m3;
+        m3.alturas.assign(m3.terrenoN * m3.terrenoN, 0);
+        m3.pintura.assign(m3.pinturaN * m3.pinturaN * 4, 255);
+        t3.esculpir(0, 0, 10, 2.0f, 0, 0, 1, 0.0f); // quadrado, borda dura
+        CHECK(t3.alturaEm(8, 8) > 0.5f, "pincel quadrado atinge o canto");
+        CHECK(std::fabs(t3.alturaEm(14, 0)) < 0.01f, "pincel nao vaza do raio");
+        for (auto& h : m3.alturas) h = 3.1f;
+        t3.esculpir(0, 0, 14, 1.0f, 4); // plato
+        CHECK(std::fabs(t3.alturaEm(0, 0) - 2.5f) < 0.35f, "plato quantiza em degrau");
+        for (int j = 0; j < m3.terrenoN; j++)
+            for (int i = 0; i < m3.terrenoN; i++)
+                m3.alturas[j * m3.terrenoN + i] = (i % 2) ? 6.0f : 0.0f;
+        float antesVar = std::fabs(t3.alturaEm(2, 0) - t3.alturaEm(0, 0));
+        t3.suavizarCaminho(0, 0, 12);
+        float depoisVar = std::fabs(t3.alturaEm(2, 0) - t3.alturaEm(0, 0));
+        CHECK(depoisVar < antesVar, "caminho nivela o terreno sob o pincel");
+    }
 
     printf(falhas == 0 ? "\nTODOS OS TESTES PASSARAM\n" : "\n%d TESTE(S) FALHARAM\n", falhas);
     return falhas ? 1 : 0;

@@ -9,9 +9,27 @@ namespace mf {
 
 // Ruído determinístico simples para padrões procedurais
 inline float ruido2d(int x, int y, int seed = 0) {
-    uint32_t h = (uint32_t)(x * 374761393 + y * 668265263 + seed * 974634211);
+    uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u + (uint32_t)seed * 974634211u;
     h = (h ^ (h >> 13)) * 1274126177u;
     return ((h ^ (h >> 16)) & 0xFFFF) / 65535.0f;
+}
+
+// Ruido de valor suave (bilinear com smoothstep) + fBm para o gerador
+inline float ruidoSuave(float x, float y, int seed = 0) {
+    int ix = (int)std::floor(x), iy = (int)std::floor(y);
+    float fx = x - ix, fy = y - iy;
+    float sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+    float a = ruido2d(ix, iy, seed),     b = ruido2d(ix + 1, iy, seed);
+    float c = ruido2d(ix, iy + 1, seed), d = ruido2d(ix + 1, iy + 1, seed);
+    return lerpf(lerpf(a, b, sx), lerpf(c, d, sx), sy);
+}
+inline float fbm(float x, float y, int seed, int oitavas = 5) {
+    float soma = 0, amp = 0.5f, freq = 1.0f, norm = 0;
+    for (int i = 0; i < oitavas; i++) {
+        soma += amp * ruidoSuave(x * freq, y * freq, seed + i * 131);
+        norm += amp; amp *= 0.5f; freq *= 2.03f;
+    }
+    return soma / norm; // 0..1
 }
 
 // Cor do padrão procedural de um material num ponto (u,v em 0..1 repetível)
@@ -94,21 +112,37 @@ struct Terrain {
         return lerpf(lerpf(H(i,j), H(i+1,j), tx), lerpf(H(i,j+1), H(i+1,j+1), tx), tz);
     }
 
-    // modo: 0 levantar, 1 abaixar, 2 suavizar, 3 achatar (para altura alvo)
-    void esculpir(float cx, float cz, float raio, float forca, int modo, float alvo = 0) {
+    // Peso do pincel: forma 0=circular 1=quadrada; suavidade 0=borda dura 1=macia
+    static float pesoPincel(float dx, float dz, float raio, int forma, float suavidade) {
+        float t = (forma == 1) ? std::max(std::fabs(dx), std::fabs(dz)) / raio
+                               : std::sqrt(dx * dx + dz * dz) / raio;
+        if (t >= 1.0f) return 0.0f;
+        // suavidade 0 = topo plano ate 85% do raio; 1 = queda desde o centro
+        float inicio = lerpf(0.85f, 0.0f, clampf(suavidade, 0, 1));
+        if (t <= inicio) return 1.0f;
+        float u = (t - inicio) / (1.0f - inicio);
+        return 0.5f + 0.5f * std::cos(3.14159265f * u);
+    }
+
+    // modo: 0 levantar, 1 abaixar, 2 suavizar, 3 achatar, 4 plato (degraus)
+    void esculpir(float cx, float cz, float raio, float forca, int modo, float alvo = 0,
+                  int forma = 0, float suavidade = 0.6f) {
         int n = N();
         std::vector<float> copia = (modo == 2) ? mapa->alturas : std::vector<float>();
         for (int j = 0; j < n; j++)
             for (int i = 0; i < n; i++) {
                 float x = -tamanho()/2 + i * passo();
                 float z = -tamanho()/2 + j * passo();
-                float d = std::sqrt((x-cx)*(x-cx) + (z-cz)*(z-cz));
-                if (d > raio) continue;
-                float peso = 0.5f + 0.5f * std::cos(3.14159265f * d / raio); // falloff suave
+                float peso = pesoPincel(x - cx, z - cz, raio, forma, suavidade);
+                if (peso <= 0) continue;
                 float& h = mapa->alturas[j * n + i];
                 if (modo == 0) h += forca * peso;
                 else if (modo == 1) h -= forca * peso;
                 else if (modo == 3) h = lerpf(h, alvo, clampf(forca * 0.25f, 0, 1) * peso);
+                else if (modo == 4) { // plato: quantiza em degraus de 2.5
+                    float degrau = std::round(h / 2.5f) * 2.5f;
+                    h = lerpf(h, degrau, clampf(forca * 0.65f, 0, 1) * peso);
+                }
                 else if (modo == 2) {
                     float soma = 0; int cont = 0;
                     for (int dj = -1; dj <= 1; dj++)
@@ -140,7 +174,8 @@ struct Terrain {
     }
 
     // Pinta um círculo do material no mapa (mistura suave nas bordas)
-    void pintarCirculo(float cx, float cz, float raio, int matIdx, float forca) {
+    void pintarCirculo(float cx, float cz, float raio, int matIdx, float forca,
+                       int forma = 0, float suavidade = 0.6f) {
         const auto& m = materiais()[matIdx];
         int pn = mapa->pinturaN;
         float escala = pn / tamanho();
@@ -152,9 +187,9 @@ struct Terrain {
             for (int i = i0; i <= i1; i++) {
                 float x = i / escala - tamanho()/2;
                 float z = j / escala - tamanho()/2;
-                float d = std::sqrt((x-cx)*(x-cx) + (z-cz)*(z-cz));
-                if (d > raio) continue;
-                float peso = clampf(forca, 0, 1) * (0.35f + 0.65f * (0.5f + 0.5f * std::cos(3.14159265f * d / raio)));
+                float pesoBruto = pesoPincel(x - cx, z - cz, raio, forma, suavidade);
+                if (pesoBruto <= 0) continue;
+                float peso = clampf(forca, 0, 1) * (0.30f + 0.70f * pesoBruto);
                 Color c = corPadrao(m, i / (float)pn * 18.0f, j / (float)pn * 18.0f);
                 uint8_t* px = &mapa->pintura[(j * pn + i) * 4];
                 px[0] = (uint8_t)lerpf(px[0], clampf(c.r,0,1) * 255, peso);
@@ -163,6 +198,114 @@ struct Terrain {
                 px[3] = 255;
             }
         pinturaSuja = true;
+    }
+
+    // Pintura automatica por altura/inclinacao (pos-gerador ou pos-escultura)
+    void pintarAutomatico(float nivelAgua, int seed = 0) {
+        int pn = mapa->pinturaN;
+        if ((int)mapa->pintura.size() != pn * pn * 4) mapa->pintura.assign(pn * pn * 4, 255);
+        float escala = pn / tamanho();
+        for (int j = 0; j < pn; j++)
+            for (int i = 0; i < pn; i++) {
+                float x = i / escala - tamanho() / 2;
+                float z = j / escala - tamanho() / 2;
+                float h = alturaEm(x, z);
+                float e = passo();
+                float inclinacao = std::sqrt(
+                    std::pow(alturaEm(x + e, z) - alturaEm(x - e, z), 2) +
+                    std::pow(alturaEm(x, z + e) - alturaEm(x, z - e), 2)) / (2 * e);
+                float variacao = fbm(x * 0.045f + 40, z * 0.045f + 40, seed + 900, 3);
+                const char* id;
+                if (h < nivelAgua - 0.4f) id = "areia_molhada";
+                else if (h < nivelAgua + 0.9f) id = "areia";
+                else if (h > 19.0f && inclinacao < 1.15f) id = "neve";
+                else if (inclinacao > 0.95f) id = "rocha";
+                else if (inclinacao > 0.62f) id = (variacao > 0.55f) ? "pedra" : "terra";
+                else if (h > 11.0f) id = (variacao > 0.5f) ? "grama_seca" : "grama";
+                else if (variacao > 0.58f) id = "floresta";
+                else if (variacao < 0.34f) id = "grama_seca";
+                else id = "grama";
+                const auto& m = materiais()[indiceMaterial(id)];
+                Color c = corPadrao(m, i / (float)pn * 18.0f, j / (float)pn * 18.0f);
+                uint8_t* px = &mapa->pintura[(j * pn + i) * 4];
+                px[0] = (uint8_t)(clampf(c.r, 0, 1) * 255);
+                px[1] = (uint8_t)(clampf(c.g, 0, 1) * 255);
+                px[2] = (uint8_t)(clampf(c.b, 0, 1) * 255);
+                px[3] = 255;
+            }
+        pinturaSuja = true;
+    }
+
+    // Gerador de terreno por preset. tipo: 0 Ilha, 1 Montanhas, 2 Vale,
+    // 3 Planicie. Deterministico pela seed. Retorna o nivel de agua ideal.
+    float gerarPreset(int tipo, int seed) {
+        int n = N();
+        if ((int)mapa->alturas.size() != n * n) mapa->alturas.assign(n * n, 0.0f);
+        float nivelAgua = 0.6f;
+        for (int j = 0; j < n; j++)
+            for (int i = 0; i < n; i++) {
+                float x = -tamanho() / 2 + i * passo();
+                float z = -tamanho() / 2 + j * passo();
+                float nx = x / tamanho() + 0.5f, nz = z / tamanho() + 0.5f; // 0..1
+                float dCentro = std::sqrt((nx - 0.5f) * (nx - 0.5f) +
+                                          (nz - 0.5f) * (nz - 0.5f)) * 2.0f; // 0 centro, ~1.4 canto
+                float ruido = fbm(nx * 4.2f, nz * 4.2f, seed, 5);
+                float detalhe = fbm(nx * 11.0f, nz * 11.0f, seed + 55, 4);
+                float h = 0;
+                if (tipo == 0) {          // Ilha: massa central, oceano nas bordas
+                    float mascara = clampf(1.25f - dCentro * 1.55f, 0, 1);
+                    mascara = mascara * mascara * (3 - 2 * mascara);
+                    h = -5.5f + mascara * (4.0f + ruido * 13.0f) + (detalhe - 0.5f) * 2.2f * mascara;
+                    nivelAgua = 0.4f;
+                } else if (tipo == 1) {   // Montanhas: cristas com ridged noise
+                    float crista = 1.0f - std::fabs(ruido * 2.0f - 1.0f);
+                    crista = crista * crista;
+                    h = -1.5f + crista * 27.0f + (detalhe - 0.5f) * 3.0f;
+                    nivelAgua = 0.2f;
+                } else if (tipo == 2) {   // Vale: rio serpenteando no meio
+                    float rioX = 0.5f + 0.20f * std::sin(nz * 9.0f + seed * 0.37f);
+                    float distRio = std::fabs(nx - rioX);
+                    float paredes = clampf(distRio * 3.4f, 0, 1);
+                    paredes = paredes * paredes;
+                    h = -2.6f + paredes * (7.0f + ruido * 12.0f) + (detalhe - 0.5f) * 1.8f;
+                    nivelAgua = -0.6f;
+                } else {                  // Planicie: colinas suaves + lago raso
+                    h = 1.6f + (ruido - 0.5f) * 5.2f + (detalhe - 0.5f) * 1.1f;
+                    float dl = std::sqrt((nx - 0.68f) * (nx - 0.68f) + (nz - 0.62f) * (nz - 0.62f));
+                    h -= 3.6f * std::exp(-dl * dl / 0.012f);
+                    nivelAgua = 0.5f;
+                }
+                mapa->alturas[j * n + i] = clampf(h, -12.0f, 40.0f);
+            }
+        alturasSujas = true;
+        pintarAutomatico(nivelAgua, seed);
+        return nivelAgua;
+    }
+
+    // Caminho: suaviza/nivela o terreno sob o pincel (para estrada/trilha)
+    void suavizarCaminho(float cx, float cz, float raio) {
+        int n = N();
+        float soma = 0, pesos = 0;
+        for (int j = 0; j < n; j++)
+            for (int i = 0; i < n; i++) {
+                float x = -tamanho() / 2 + i * passo();
+                float z = -tamanho() / 2 + j * passo();
+                float p = pesoPincel(x - cx, z - cz, raio, 0, 0.7f);
+                if (p > 0) { soma += mapa->alturas[j * n + i] * p; pesos += p; }
+            }
+        if (pesos <= 0) return;
+        float media = soma / pesos;
+        for (int j = 0; j < n; j++)
+            for (int i = 0; i < n; i++) {
+                float x = -tamanho() / 2 + i * passo();
+                float z = -tamanho() / 2 + j * passo();
+                float p = pesoPincel(x - cx, z - cz, raio, 0, 0.7f);
+                if (p > 0) {
+                    float& h = mapa->alturas[j * n + i];
+                    h = lerpf(h, media, clampf(p * 0.55f, 0, 1));
+                }
+            }
+        alturasSujas = true;
     }
 
     // Marcha o raio até bater no terreno. Retorna true e o ponto.

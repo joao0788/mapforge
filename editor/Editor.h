@@ -43,7 +43,11 @@ public:
         atualizarAmbiente();
     }
 
-    void redimensionar(int w, int h) { rend.largura = w; rend.altura = h; }
+    void redimensionar(int w, int h) {
+        rend.largura = w; rend.altura = h;
+        // UI em unidades logicas (base 720p): celular 1080p -> escala 1.5
+        rend.uiEscala = clampf(h / 720.0f, 0.8f, 1.9f);
+    }
 
     // Ícone PNG (assets/icons) entregue pela plataforma já decodificado
     void registrarIcone(const std::string& nome, const uint8_t* rgba, int w, int h) {
@@ -121,6 +125,9 @@ private:
     Ferramenta ferramenta = Ferramenta::Mover;
     bool modoPlay = false;
     bool painelDireito = true;
+    bool painelEsquerdo = true;
+    float larguraEsq = tema::larguraPainelPadrao(); // abas redimensionaveis
+    float larguraDir = tema::larguraPainelPadrao();
     bool menuExportar = false;
     bool menuMapas = false;
     int selId = -1;
@@ -129,10 +136,20 @@ private:
     Vec3 camAlvo{0, 2, 0};
     // pincel
     int materialSel = 0;
-    int modoEsculpir = 0; // 0 levantar 1 abaixar 2 suavizar 3 achatar
-    float pincelRaio = 9, pincelForca = 0.55f;
+    int modoEsculpir = 0; // 0 levantar 1 abaixar 2 suavizar 3 achatar 4 plato
+    float pincelRaio = 9, pincelForca = 0.55f, pincelSuavidade = 0.6f;
+    int pincelForma = 0;  // 0 circular, 1 quadrado
+    bool modoCaminho = false; // pintar caminho nivelando o terreno
+    int geradorSeed = 7;
+    int scatterQtd = 45;
+    float scatterRaio = 46;
+    uint32_t rngEstado = 123456789u;
+    float rng01() { // xorshift deterministico p/ scatter
+        rngEstado ^= rngEstado << 13; rngEstado ^= rngEstado >> 17; rngEstado ^= rngEstado << 5;
+        return (rngEstado & 0xFFFFFF) / 16777216.0f;
+    }
     // desfazer
-    struct Snapshot { std::vector<float> alturas; std::vector<uint8_t> pintura; };
+    struct Snapshot { std::vector<float> alturas; std::vector<uint8_t> pintura; float nivelAgua = 0.6f; };
     std::vector<Snapshot> desfazerPilha;
     std::vector<Snapshot> refazerPilha;
     // caches GPU
@@ -375,8 +392,8 @@ private:
         Vec3 cima = cross(direita, frente);
         float aspecto = (float)rend.largura / std::max(1, rend.altura);
         float tanF = std::tan(deg2rad(55) * 0.5f);
-        float nx = (px / rend.largura * 2 - 1) * aspecto * tanF;
-        float ny = (1 - py / rend.altura * 2) * tanF;
+        float nx = (px / rend.larguraUi() * 2 - 1) * aspecto * tanF;
+        float ny = (1 - py / rend.alturaUi() * 2) * tanF;
         return {olho, (frente + direita * nx + cima * ny).normalized()};
     }
 
@@ -418,10 +435,16 @@ private:
             std::vector<Vec3> circulo;
             for (int i = 0; i < 40; i++) {
                 float a0 = i * 6.2831853f / 40, a1 = (i + 1) * 6.2831853f / 40;
-                float x0 = pontoPincel.x + std::cos(a0) * pincelRaio;
-                float z0 = pontoPincel.z + std::sin(a0) * pincelRaio;
-                float x1 = pontoPincel.x + std::cos(a1) * pincelRaio;
-                float z1 = pontoPincel.z + std::sin(a1) * pincelRaio;
+                auto formaPt = [&](float a, float r, float& ox, float& oz) {
+                    if (pincelForma == 1) { // quadrado: projeta no perimetro
+                        float c = std::cos(a), sn = std::sin(a);
+                        float m = std::max(std::fabs(c), std::fabs(sn));
+                        ox = pontoPincel.x + c / m * r; oz = pontoPincel.z + sn / m * r;
+                    } else { ox = pontoPincel.x + std::cos(a) * r; oz = pontoPincel.z + std::sin(a) * r; }
+                };
+                float x0, z0, x1, z1;
+                formaPt(a0, pincelRaio, x0, z0);
+                formaPt(a1, pincelRaio, x1, z1);
                 circulo.push_back({x0, terreno.alturaEm(x0, z0) + 0.25f, z0});
                 circulo.push_back({x1, terreno.alturaEm(x1, z1) + 0.25f, z1});
             }
@@ -566,27 +589,29 @@ private:
     // ---------------- ações do editor ----------------
     void empurrarDesfazer() {
         refazerPilha.clear();
-        desfazerPilha.push_back({mapa.alturas, mapa.pintura});
+        desfazerPilha.push_back({mapa.alturas, mapa.pintura, mapa.ambiente.nivelAgua});
         if (desfazerPilha.size() > 24) desfazerPilha.erase(desfazerPilha.begin());
     }
     void desfazer() {
         if (desfazerPilha.empty()) { avisar("Nada para desfazer"); return; }
-        refazerPilha.push_back({mapa.alturas, mapa.pintura});
+        refazerPilha.push_back({mapa.alturas, mapa.pintura, mapa.ambiente.nivelAgua});
         auto s = std::move(desfazerPilha.back());
         desfazerPilha.pop_back();
         mapa.alturas = std::move(s.alturas);
         mapa.pintura = std::move(s.pintura);
+        mapa.ambiente.nivelAgua = s.nivelAgua;
         terreno.alturasSujas = terreno.pinturaSuja = true;
         avisar("Desfeito");
     }
 
     void refazer() {
         if (refazerPilha.empty()) { avisar("Nada para refazer"); return; }
-        desfazerPilha.push_back({mapa.alturas, mapa.pintura});
+        desfazerPilha.push_back({mapa.alturas, mapa.pintura, mapa.ambiente.nivelAgua});
         auto s = std::move(refazerPilha.back());
         refazerPilha.pop_back();
         mapa.alturas = std::move(s.alturas);
         mapa.pintura = std::move(s.pintura);
+        mapa.ambiente.nivelAgua = s.nivelAgua;
         terreno.alturasSujas = terreno.pinturaSuja = true;
         avisar("Refeito");
     }
@@ -597,12 +622,87 @@ private:
         o.tipo = tipo; o.nome = nome; o.asset = asset;
         // nasce na frente da câmera, no centro da vista
         Vec3 p;
-        Ray r = raioDaTela(rend.largura / 2.0f, rend.altura / 2.0f);
+        Ray r = raioDaTela(rend.larguraUi() / 2.0f, rend.alturaUi() / 2.0f);
         if (terreno.raycast(r, p)) { o.pos = {p.x, 0, p.z}; }
         else o.pos = {camAlvo.x, 0, camAlvo.z};
         mapa.objetos.push_back(o);
         selId = o.id;
         ferramenta = Ferramenta::Mover;
+    }
+
+    void gerarTerrenoPreset(int tipo) {
+        empurrarDesfazer();
+        mapa.ambiente.nivelAgua = terreno.gerarPreset(tipo, geradorSeed);
+        mapa.chaoTextura.clear();
+        const char* nomes[] = {"Ilha", "Montanhas", "Vale", "Planicie"};
+        avisar(std::string("Terreno gerado: ") + nomes[tipo] +
+               " (seed " + std::to_string(geradorSeed) + ")");
+        geradorSeed += 17; // proximo clique gera variacao nova
+        salvarAutosave();
+    }
+
+    // Espalha objetos de natureza ao redor do centro da camera
+    void espalharObjetos(int tipoScatter) {
+        struct Opcao { const char* id; const char* nome; };
+        const Opcao arvores[] = {{"arvore", "Arvore"}, {"pinheiro", "Pinheiro"}};
+        const Opcao pedras[] = {{"pedra", "Pedra"}, {"cristal", "Cristal"}};
+        rngEstado = 987654321u + (uint32_t)(geradorSeed * 7919 + mapa.objetos.size() * 104729);
+        float T = mapa.terrenoTamanho / 2 - 4;
+        int colocados = 0, tentativas = 0;
+        std::vector<Vec2> posicoes;
+        while (colocados < scatterQtd && tentativas < scatterQtd * 14) {
+            tentativas++;
+            float ang = rng01() * 6.2831853f;
+            float dist = std::sqrt(rng01()) * scatterRaio;
+            float x = clampf(camAlvo.x + std::cos(ang) * dist, -T, T);
+            float z = clampf(camAlvo.z + std::sin(ang) * dist, -T, T);
+            float h = terreno.alturaEm(x, z);
+            if (h <= mapa.ambiente.nivelAgua + 0.35f) continue; // fora da agua
+            float e = terreno.passo();
+            float inclinacao = std::sqrt(
+                std::pow(terreno.alturaEm(x + e, z) - terreno.alturaEm(x - e, z), 2) +
+                std::pow(terreno.alturaEm(x, z + e) - terreno.alturaEm(x, z - e), 2)) / (2 * e);
+            if (inclinacao > 0.85f) continue; // nao planta em encosta forte
+            bool perto = false;
+            for (auto& q : posicoes) {
+                float dx = q.x - x, dy = q.y - z;
+                if (dx * dx + dy * dy < 9.0f) { perto = true; break; }
+            }
+            if (perto) continue;
+            Opcao op;
+            if (tipoScatter == 0) op = arvores[rng01() < 0.65f ? 0 : 1];
+            else if (tipoScatter == 1) op = {"pinheiro", "Pinheiro"};
+            else if (tipoScatter == 2) op = pedras[rng01() < 0.85f ? 0 : 1];
+            else op = (rng01() < 0.7f) ? arvores[rng01() < 0.6f ? 0 : 1]
+                                       : pedras[rng01() < 0.85f ? 0 : 1];
+            MapObject o;
+            o.id = mapa.proximoId++;
+            o.tipo = op.id;
+            o.nome = std::string("Espalhado ") + op.nome;
+            o.pos = {x, 0, z};
+            o.rot = {0, rng01() * 360.0f, 0};
+            float esc = 0.7f + rng01() * 0.95f;
+            o.escala = {esc, esc * (0.85f + rng01() * 0.4f), esc};
+            mapa.objetos.push_back(o);
+            posicoes.push_back({x, z});
+            colocados++;
+        }
+        avisar(std::to_string(colocados) + " objetos espalhados");
+        salvarAutosave();
+    }
+    int contarEspalhados() {
+        int n = 0;
+        for (auto& o : mapa.objetos) if (o.nome.rfind("Espalhado ", 0) == 0) n++;
+        return n;
+    }
+    void limparEspalhados() {
+        int antes = (int)mapa.objetos.size();
+        mapa.objetos.erase(std::remove_if(mapa.objetos.begin(), mapa.objetos.end(),
+            [](const MapObject& o){ return o.nome.rfind("Espalhado ", 0) == 0; }),
+            mapa.objetos.end());
+        if (selecionado() == nullptr) selId = -1;
+        avisar(std::to_string(antes - (int)mapa.objetos.size()) + " espalhados removidos");
+        salvarAutosave();
     }
 
     bool salvarArquivo(const std::string& caminho, const std::string& conteudo) {
@@ -668,21 +768,32 @@ private:
 
     // ---------------- interface ----------------
     // Widgets imediatos: desenham e registram área de toque.
+    // Corta o texto com ".." para caber na largura dada (nunca vaza)
+    std::string textoCaber(const std::string& texto, float larguraMax, float fonte) {
+        if (rend.larguraTexto(texto, fonte) <= larguraMax) return texto;
+        std::string t = texto;
+        while (!t.empty() && rend.larguraTexto(t + "..", fonte) > larguraMax) t.pop_back();
+        return t + "..";
+    }
     bool botao(float x, float y, float w, float h, const std::string& rotulo,
                bool ativo = false, const std::string& icone = "") {
         Color fundo = ativo ? tema::fundoSelecionado() : tema::fundoBotao();
+        rend.uiRetangulo(x, y + 2, w, h, {0, 0, 0, 0.25f}); // sombra simples
         rend.uiRetangulo(x, y, w, h, fundo);
         rend.uiBorda(x, y, w, h, tema::borda(), 1.0f);
         Color corTexto = tema::texto();
-        if (ativo) rend.uiRetangulo(x, y, 3, h, tema::acento());
-        float tx = x + 10;
-        if (!icone.empty() && icones.count(icone)) {
-            float s = h - 14;
-            iconesUi.push_back({icones[icone], x + 8, y + 7, s, s, corTexto});
-            tx = x + 14 + s;
-        }
+        if (ativo) rend.uiRetangulo(x, y, 4, h, tema::acento());
         float fonte = tema::tamanhoFonte();
-        rend.uiTexto(tx, y + (h - fonte) / 2, rotulo, fonte, corTexto);
+        float tx = x + 12;
+        bool temIcone = !icone.empty() && icones.count(icone);
+        if (temIcone) {
+            float si = std::min(h - 16, 30.0f);
+            iconesUi.push_back({icones[icone], x + 9, y + (h - si) / 2, si, si, corTexto});
+            tx = x + 15 + si;
+        }
+        std::string txt = textoCaber(rotulo, w - (tx - x) - 8, fonte);
+        if (!temIcone) tx = x + std::max(6.0f, (w - rend.larguraTexto(txt, fonte)) / 2);
+        rend.uiTexto(tx, y + (h - fonte) / 2, txt, fonte, corTexto);
         hits.push_back({x, y, w, h, nullptr, nullptr});
         return false; // ação registrada via botaoAcao
     }
@@ -695,52 +806,107 @@ private:
                 float fonte = 0) {
         rend.uiTexto(x, y, texto, fonte > 0 ? fonte : tema::tamanhoFontePequena(), cor);
     }
+    void rotuloCaber(float x, float y, float larguraMax, const std::string& texto,
+                     Color cor = tema::textoFraco(), float fonte = 0) {
+        float f = fonte > 0 ? fonte : tema::tamanhoFontePequena();
+        rend.uiTexto(x, y, textoCaber(texto, larguraMax, f), f, cor);
+    }
+    void secao(float x, float y, float w, const std::string& titulo) {
+        rotuloCaber(x, y, w, titulo, tema::textoFraco(), tema::tamanhoFontePequena());
+        rend.uiRetangulo(x, y + 17, w, 1, tema::borda());
+    }
     // Slider horizontal: valor 0..1 via callback
     void slider(float x, float y, float w, float valor01, std::function<void(float)> aoMudar) {
-        float h = 26;
-        rend.uiRetangulo(x, y + h/2 - 3, w, 6, tema::fundoCampo());
-        rend.uiRetangulo(x, y + h/2 - 3, w * clampf(valor01, 0, 1), 6, tema::acento());
+        float h = 34;
+        rend.uiRetangulo(x, y + h/2 - 4, w, 8, tema::fundoCampo());
+        rend.uiRetangulo(x, y + h/2 - 4, w * clampf(valor01, 0, 1), 8, tema::acento());
         float cx = x + w * clampf(valor01, 0, 1);
-        rend.uiCirculo(cx, y + h/2, 11, tema::texto());
-        rend.uiCirculo(cx, y + h/2, 9, tema::fundoBotaoHover());
-        hits.push_back({x - 8, y, w + 16, h, nullptr,
-            [this, x, w, aoMudar](float px) { aoMudar(clampf((px - x) / w, 0, 1)); }});
+        rend.uiCirculo(cx, y + h/2, 13, tema::texto());
+        rend.uiCirculo(cx, y + h/2, 10.5f, tema::fundoBotaoHover());
+        hits.push_back({x - 10, y - 4, w + 20, h + 8, nullptr,
+            [x, w, aoMudar](float px) { aoMudar(clampf((px - x) / w, 0, 1)); }});
     }
-    // Campo numérico com - / + (passo) e valor
+    // Rotulo + slider com valor numerico a direita (linha completa de ajuste)
+    void ajusteSlider(float x, float y, float w, const std::string& nome,
+                      const std::string& valorTxt, float valor01,
+                      std::function<void(float)> aoMudar) {
+        rotuloCaber(x, y, w - 64, nome);
+        float f = tema::tamanhoFonte();
+        rend.uiTexto(x + w - rend.larguraTexto(valorTxt, f), y - 1, valorTxt, f, tema::texto());
+        slider(x, y + 18, w, valor01, aoMudar);
+    }
+    // Campo numerico: rotulo (truncado) + [-] valor centralizado [+]
     void campoNumero(float x, float y, float w, const std::string& nome, float valor,
                      float passo, std::function<void(float)> aoMudar, const char* fmt = "%.1f") {
-        rotulo(x, y + 4, nome);
-        float bw = 34, campoW = w - 92;
-        botaoAcao(x + w - campoW - bw - 4, y, bw, 30, "-", [aoMudar, valor, passo]{ aoMudar(valor - passo); });
-        rend.uiRetangulo(x + w - campoW, y, campoW, 30, tema::fundoCampo());
-        rend.uiBorda(x + w - campoW, y, campoW, 30, tema::borda(), 1.0f);
+        float h = 38, bw = 40;
+        float valorW = std::max(74.0f, w * 0.30f);
+        float rotuloW = w - valorW - bw * 2 - 14;
+        rotuloCaber(x, y + (h - tema::tamanhoFontePequena()) / 2, rotuloW, nome,
+                    tema::textoFraco(), tema::tamanhoFonte());
+        float bx = x + rotuloW + 6;
+        botaoAcao(bx, y, bw, h, "-", [aoMudar, valor, passo]{ aoMudar(valor - passo); });
+        float vx = bx + bw + 4;
+        rend.uiRetangulo(vx, y, valorW, h, tema::fundoCampo());
+        rend.uiBorda(vx, y, valorW, h, tema::borda(), 1.0f);
         char buf[32]; snprintf(buf, sizeof buf, fmt, valor);
-        rend.uiTexto(x + w - campoW + 8, y + 7, buf, tema::tamanhoFonte(), tema::texto());
-        botaoAcao(x + w - bw, y, bw, 30, "+", [aoMudar, valor, passo]{ aoMudar(valor + passo); });
-        // o campo do meio também aceita arrasto fino
-        hits.push_back({x + w - campoW, y, campoW - bw - 2, 30, nullptr,
-            [aoMudar, valor](float){ aoMudar(valor); }});
+        std::string txt = textoCaber(buf, valorW - 8, tema::tamanhoFonte());
+        rend.uiTexto(vx + (valorW - rend.larguraTexto(txt, tema::tamanhoFonte())) / 2,
+                     y + (h - tema::tamanhoFonte()) / 2, txt, tema::tamanhoFonte(), tema::texto());
+        botaoAcao(vx + valorW + 4, y, bw, h, "+", [aoMudar, valor, passo]{ aoMudar(valor + passo); });
     }
 
     void desenharInterface(float /*dt*/) {
         hits.clear();
         iconesUi.clear();
-        float W = (float)rend.largura, H = (float)rend.altura;
+        float W = rend.larguraUi(), H = rend.alturaUi();
         if (modoPlay) { desenharUiPlay(W, H); return; }
         desenharBarraTopo(W);
         desenharColunaModos(H);
-        desenharPainelEsquerdo(H);
+        if (painelEsquerdo) desenharPainelEsquerdo(H);
         desenharBarraStatus(W, H);
         desenharCompasso(W);
         if (painelDireito) desenharPainelDireito(W, H);
+        desenharAlcasPaineis(W, H);   // por cima dos paineis: prioridade no arrasto
         if (menuExportar) desenharMenuExportar(W, H);
         if (menuMapas) desenharMenuMapas(W, H);
         if (avisoTempo > 0 && !aviso.empty()) {
-            float w = rend.larguraTexto(aviso, tema::tamanhoFonte()) + 28;
-            float x = (W - w) / 2, y = H - 64;
-            rend.uiRetangulo(x, y, w, 40, tema::fundoPainel2());
-            rend.uiBorda(x, y, w, 40, tema::borda(), 1.0f);
-            rend.uiTexto(x + 14, y + 12, aviso, tema::tamanhoFonte(), tema::texto());
+            float f = tema::tamanhoFonte();
+            std::string txt = textoCaber(aviso, W - 120, f);
+            float w = rend.larguraTexto(txt, f) + 36;
+            float x = (W - w) / 2, y = H - 78;
+            rend.uiRetangulo(x + 3, y + 3, w, 44, {0, 0, 0, 0.35f});
+            rend.uiRetangulo(x, y, w, 44, tema::fundoPainel2());
+            rend.uiBorda(x, y, w, 44, tema::borda(), 1.0f);
+            rend.uiTexto(x + 18, y + (44 - f) / 2, txt, f, tema::texto());
+        }
+    }
+
+    // Alcas de redimensionar (arrastar a borda) + abas para reabrir recolhidos
+    void desenharAlcasPaineis(float W, float H) {
+        float y0 = tema::alturaBarraTopo();
+        float colW = tema::larguraColunaModos();
+        auto alca = [&](float bx, std::function<void(float)> aoArrastar) {
+            // faixa visivel com pegada (3 pontinhos) no meio
+            rend.uiRetangulo(bx - 3, y0, 6, H - y0 - 30, tema::fundoPainel2());
+            rend.uiRetangulo(bx - 1, y0, 2, H - y0 - 30, tema::acento());
+            float cy = y0 + (H - y0 - 30) / 2;
+            for (int i = -1; i <= 1; i++)
+                rend.uiCirculo(bx, cy + i * 16, 3.2f, tema::texto());
+            hits.push_back({bx - 15, y0, 30, H - y0 - 30, nullptr, std::move(aoArrastar)});
+        };
+        if (painelEsquerdo) {
+            alca(colW + larguraEsq, [this, colW](float px) {
+                larguraEsq = clampf(px - colW, tema::larguraPainelMin(), tema::larguraPainelMax());
+            });
+        } else {
+            botaoAcao(colW + 2, y0 + 10, 34, 64, ">", [this]{ painelEsquerdo = true; });
+        }
+        if (painelDireito) {
+            alca(W - larguraDir, [this, W](float px) {
+                larguraDir = clampf(W - px, tema::larguraPainelMin(), tema::larguraPainelMax());
+            });
+        } else {
+            botaoAcao(W - 36, y0 + 10, 34, 64, "<", [this]{ painelDireito = true; });
         }
     }
 
@@ -748,37 +914,39 @@ private:
         float h = tema::alturaBarraTopo();
         rend.uiRetangulo(0, 0, W, h, tema::fundoPainel());
         rend.uiRetangulo(0, h - 1, W, 1, tema::borda());
-        // menu do projeto + nome do mapa
-        botaoAcao(8, 4, 48, h - 8, "", [this]{ menuMapas = !menuMapas; menuExportar = false; },
+        botaoAcao(8, 5, 52, h - 10, "", [this]{ menuMapas = !menuMapas; menuExportar = false; },
                   menuMapas, "menu-2");
-        rend.uiTexto(64, 10, "MAPFORGE", 17, tema::texto());
-        rend.uiTexto(64, 30, mapa.nome, tema::tamanhoFontePequena(), tema::textoFraco());
-        float x = 210;
-        botaoAcao(x, 4, 48, h - 8, "", [this]{ desfazer(); }, false, "arrow-back-up");
-        x += 54;
-        botaoAcao(x, 4, 48, h - 8, "", [this]{ refazer(); }, false, "arrow-forward-up");
-        x += 54;
-        botaoAcao(x, 4, 48, h - 8, "", [this]{ salvarMapa(); }, false, "device-floppy");
-        // direita: Play (primario), Exportar, Explorer
-        float bw = 118;
+        rend.uiTexto(70, 7, "MAPFORGE", 17, tema::texto());
+        rend.uiTexto(70, 30, textoCaber(mapa.nome, 150, tema::tamanhoFontePequena()),
+                     tema::tamanhoFontePequena(), tema::textoFraco());
+        float x = 232;
+        botaoAcao(x, 5, 52, h - 10, "", [this]{ desfazer(); }, false, "arrow-back-up");
+        x += 58;
+        botaoAcao(x, 5, 52, h - 10, "", [this]{ refazer(); }, false, "arrow-forward-up");
+        x += 58;
+        botaoAcao(x, 5, 52, h - 10, "", [this]{ salvarMapa(); }, false, "device-floppy");
+        // direita: Explorer, Play (primario), Exportar
+        float bw = 132;
         float rx = W - bw - 10;
-        botaoAcao(rx, 4, bw, h - 8, "Exportar", [this]{ menuExportar = !menuExportar; menuMapas = false; },
+        botaoAcao(rx, 5, bw, h - 10, "Exportar", [this]{ menuExportar = !menuExportar; menuMapas = false; },
                   menuExportar, "file-export");
         rx -= bw + 8;
-        // Play primario
-        rend.uiRetangulo(rx, 4, bw, h - 8, tema::primario());
+        rend.uiRetangulo(rx, 7, bw, h - 10, {0, 0, 0, 0.25f});
+        rend.uiRetangulo(rx, 5, bw, h - 10, tema::primario());
+        rend.uiBorda(rx, 5, bw, h - 10, tema::borda(), 1.0f);
         if (icones.count("player-play-filled"))
-            iconesUi.push_back({icones["player-play-filled"], rx + 12, 12, 28, 28, tema::acentoTexto()});
-        rend.uiTexto(rx + 48, 18, "Play", tema::tamanhoFonte(), tema::acentoTexto());
-        hits.push_back({rx, 4, bw, h - 8, [this]{ entrarPlay(); }, nullptr});
-        rx -= 56;
-        botaoAcao(rx, 4, 48, h - 8, "", [this]{ painelDireito = !painelDireito; },
+            iconesUi.push_back({icones["player-play-filled"], rx + 16, 13, 28, 28, tema::acentoTexto()});
+        rend.uiTexto(rx + 54, 5 + (h - 10 - tema::tamanhoFonte()) / 2, "Play",
+                     tema::tamanhoFonte(), tema::acentoTexto());
+        hits.push_back({rx, 5, bw, h - 10, [this]{ entrarPlay(); }, nullptr});
+        rx -= 60;
+        botaoAcao(rx, 5, 52, h - 10, "", [this]{ painelDireito = !painelDireito; },
                   painelDireito, "list-tree");
     }
 
-    // Coluna de modos a esquerda (spec 5.2): Objetos/Terreno/Pintura/Ambiente
+    // Coluna de modos a esquerda: Objetos/Terreno/Pintura/Ambiente/Mover
     void desenharColunaModos(float H) {
-        float w = 64, y0 = tema::alturaBarraTopo();
+        float w = tema::larguraColunaModos(), y0 = tema::alturaBarraTopo();
         rend.uiRetangulo(0, y0, w, H - y0, tema::fundoPainel());
         rend.uiRetangulo(w - 1, y0, 1, H - y0, tema::borda());
         struct Modo { Ferramenta f; const char* nome; const char* icone; };
@@ -789,22 +957,25 @@ private:
             {Ferramenta::Ambiente, "Ambiente", "sun"},
             {Ferramenta::Mover, "Mover", "arrows-move"},
         };
-        float y = y0 + 8;
+        float y = y0 + 10;
         for (auto& m : modos) {
             bool ativo = ferramenta == m.f;
+            float itemH = 70;
             if (ativo) {
-                rend.uiRetangulo(0, y, w, 62, tema::fundoSelecionado());
-                rend.uiRetangulo(0, y, 3, 62, tema::acento());
+                rend.uiRetangulo(0, y, w, itemH, tema::fundoSelecionado());
+                rend.uiRetangulo(0, y, 4, itemH, tema::acento());
             }
             if (icones.count(m.icone))
-                iconesUi.push_back({icones[m.icone], (w - 28) / 2, y + 7, 28, 28,
+                iconesUi.push_back({icones[m.icone], (w - 30) / 2, y + 8, 30, 30,
                                     ativo ? tema::texto() : tema::textoFraco()});
-            float tw = rend.larguraTexto(m.nome, 11.5f);
-            rend.uiTexto((w - tw) / 2, y + 41, m.nome, 11.5f,
+            float fonte = 11.5f;
+            while (fonte > 8 && rend.larguraTexto(m.nome, fonte) > w - 6) fonte -= 0.5f;
+            float tw = rend.larguraTexto(m.nome, fonte);
+            rend.uiTexto((w - tw) / 2, y + 46, m.nome, fonte,
                          ativo ? tema::texto() : tema::textoFraco());
             Ferramenta f = m.f;
-            hits.push_back({0, y, w, 62, [this, f]{ ferramenta = f; }, nullptr});
-            y += 68;
+            hits.push_back({0, y, w, itemH, [this, f]{ ferramenta = f; painelEsquerdo = true; }, nullptr});
+            y += itemH + 6;
         }
     }
 
@@ -818,18 +989,50 @@ private:
     }
 
     void painelBase(float x, float y, float w, float h, const std::string& titulo) {
+        rend.uiRetangulo(x + 3, y + 3, w, h, {0, 0, 0, 0.30f}); // sombra
         rend.uiRetangulo(x, y, w, h, tema::fundoPainel());
         rend.uiBorda(x, y, w, h, tema::borda(), 1.0f);
-        rend.uiRetangulo(x, y, w, 34, tema::fundoPainel2());
-        rend.uiTexto(x + 12, y + 9, titulo, tema::tamanhoFonteTitulo(), tema::texto());
+        rend.uiRetangulo(x, y, w, 40, tema::fundoPainel2());
+        rend.uiRetangulo(x, y + 39, w, 1, tema::borda());
+        float f = tema::tamanhoFonteTitulo();
+        rend.uiTexto(x + 14, y + (40 - f) / 2,
+                     textoCaber(titulo, w - 66, f), f, tema::texto());
         // bloqueia toque atravessando o painel
         hits.push_back({x, y, w, h, []{}, nullptr});
     }
+    // Botao de recolher no cabecalho do painel
+    void botaoRecolher(float x, float y, const std::string& seta, std::function<void()> acao) {
+        botaoAcao(x, y + 4, 38, 32, seta, std::move(acao));
+    }
+
+    // Controles comuns do pincel (tamanho/forca/suavidade/forma)
+    float controlesPincel(float x, float y, float cw, bool comForma) {
+        char buf[32];
+        snprintf(buf, sizeof buf, "%.0f", pincelRaio);
+        ajusteSlider(x, y, cw, "TAMANHO DO PINCEL", buf, (pincelRaio - 2) / 26.0f,
+                     [this](float v){ pincelRaio = 2 + v * 26; });
+        y += 58;
+        snprintf(buf, sizeof buf, "%.0f%%", pincelForca * 100);
+        ajusteSlider(x, y, cw, "FORCA", buf, (pincelForca - 0.08f) / 0.92f,
+                     [this](float v){ pincelForca = 0.08f + v * 0.92f; });
+        y += 58;
+        snprintf(buf, sizeof buf, "%.0f%%", pincelSuavidade * 100);
+        ajusteSlider(x, y, cw, "SUAVIDADE DA BORDA", buf, pincelSuavidade,
+                     [this](float v){ pincelSuavidade = v; });
+        y += 58;
+        if (comForma) {
+            botaoAcao(x, y, cw/2 - 4, 40, "Circulo", [this]{ pincelForma = 0; }, pincelForma == 0, "circle");
+            botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 40, "Quadrado", [this]{ pincelForma = 1; }, pincelForma == 1, "square");
+            y += 50;
+        }
+        return y;
+    }
 
     void desenharPainelEsquerdo(float H) {
-        float w = tema::larguraPainel();
+        float colW = tema::larguraColunaModos();
+        float w = larguraEsq;
         float y0 = tema::alturaBarraTopo();
-        float h = H - y0;
+        float h = H - y0 - 30; // acima da barra de status
         std::string titulo;
         switch (ferramenta) {
             case Ferramenta::Mover: titulo = "Mover / Selecionar"; break;
@@ -838,121 +1041,155 @@ private:
             case Ferramenta::Objetos: titulo = "Objetos e Assets"; break;
             case Ferramenta::Ambiente: titulo = "Ambiente e Ceu"; break;
         }
-        painelBase(64, y0, w, h, titulo);
-        float x = 76, y = y0 + 46, cw = w - 24;
+        painelBase(colW, y0, w, h, titulo);
+        botaoRecolher(colW + w - 44, y0, "<<", [this]{ painelEsquerdo = false; });
+        float x = colW + 14, y = y0 + 54, cw = w - 28;
+        float fimY = y0 + h - 12;
         if (ferramenta == Ferramenta::Mover) {
-            rotulo(x, y, "Arraste um objeto para mover."); y += 22;
-            rotulo(x, y, "Arraste o fundo para girar a camera."); y += 22;
-            rotulo(x, y, "Pinca para zoom."); y += 34;
+            rotuloCaber(x, y, cw, "Arraste um objeto para mover."); y += 24;
+            rotuloCaber(x, y, cw, "Arraste o fundo para girar a camera."); y += 24;
+            rotuloCaber(x, y, cw, "Pinca com dois dedos para zoom."); y += 38;
             if (auto* o = selecionado()) {
-                rend.uiTexto(x, y, o->nome, tema::tamanhoFonteTitulo(), tema::texto()); y += 30;
-                botaoAcao(x, y, cw/2 - 4, 38, "Girar -15", [this]{ if (auto* s = selecionado()) s->rot.y -= 15; }, false, "rotate-3d");
-                botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 38, "Girar +15", [this]{ if (auto* s = selecionado()) s->rot.y += 15; }, false, "rotate-3d");
-                y += 46;
-                rotulo(x, y, "ESCALA RAPIDA"); y += 20;
+                secao(x, y, cw, "OBJETO SELECIONADO"); y += 30;
+                rend.uiTexto(x, y, textoCaber(o->nome, cw, tema::tamanhoFonteTitulo()),
+                             tema::tamanhoFonteTitulo(), tema::texto()); y += 36;
+                botaoAcao(x, y, cw/2 - 4, 42, "Girar -15", [this]{ if (auto* s2 = selecionado()) s2->rot.y -= 15; }, false, "rotate-3d");
+                botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 42, "Girar +15", [this]{ if (auto* s2 = selecionado()) s2->rot.y += 15; }, false, "rotate-3d");
+                y += 54;
+                secao(x, y, cw, "ESCALA RAPIDA"); y += 30;
                 const float escalas[] = {0.5f, 1.0f, 2.0f, 4.0f};
                 for (int i = 0; i < 4; i++) {
                     char buf[16]; snprintf(buf, sizeof buf, "%.1fx", escalas[i]);
                     float bw = (cw - 18) / 4;
-                    botaoAcao(x + i * (bw + 6), y, bw, 36, buf,
-                              [this, e = escalas[i]]{ if (auto* s = selecionado()) s->escala = {e, e, e}; });
+                    botaoAcao(x + i * (bw + 6), y, bw, 40, buf,
+                              [this, e = escalas[i]]{ if (auto* s2 = selecionado()) s2->escala = {e, e, e}; });
                 }
-                y += 48;
-                botaoAcao(x, y, cw/2 - 4, 38, "Duplicar", [this]{ duplicarSelecionado(); }, false, "copy");
-                botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 38, "Apagar", [this]{ apagarSelecionado(); }, false, "trash");
-                y += 52;
+                y += 54;
+                botaoAcao(x, y, cw/2 - 4, 42, "Duplicar", [this]{ duplicarSelecionado(); }, false, "copy");
+                botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 42, "Apagar", [this]{ apagarSelecionado(); }, false, "trash");
+                y += 58;
             } else {
-                rotulo(x, y, "Nenhum objeto selecionado."); y += 24;
-                rotulo(x, y, "Toque num objeto do mapa ou da"); y += 20;
-                rotulo(x, y, "lista Explorer a direita."); y += 34;
+                rotuloCaber(x, y, cw, "Nenhum objeto selecionado."); y += 26;
+                rotuloCaber(x, y, cw, "Toque num objeto do mapa ou da lista"); y += 22;
+                rotuloCaber(x, y, cw, "Explorer a direita."); y += 40;
             }
-            botaoAcao(x, y, cw, 38, "Desfazer terreno/pintura", [this]{ desfazer(); }, false, "arrow-back-up");
+            botaoAcao(x, y, cw, 42, "Desfazer terreno/pintura", [this]{ desfazer(); }, false, "arrow-back-up");
         } else if (ferramenta == Ferramenta::Pintar) {
-            rotulo(x, y, "Selecione o material e pinte"); y += 20;
-            rotulo(x, y, "arrastando sobre o mapa."); y += 28;
-            y = gradeMateriais(x, y, cw, h - (y - y0) - 150, rolagemMateriais,
+            botaoAcao(x, y, cw/2 - 4, 42, "Material", [this]{ modoCaminho = false; }, !modoCaminho, "brush");
+            botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 42, "Caminho", [this]{
+                modoCaminho = true;
+                if (materialSel == indiceMaterial("grama")) materialSel = indiceMaterial("terra");
+            }, modoCaminho, "road");
+            y += 50;
+            rotuloCaber(x, y, cw, modoCaminho
+                ? "Arraste: pinta e nivela o terreno (estrada)."
+                : "Selecione o material e pinte arrastando.");
+            y += 28;
+            float gradeH = std::max(110.0f, fimY - y - 58 * 3 - 50 - 54);
+            y = gradeMateriais(x, y, cw, gradeH, rolagemMateriais,
                 [this](int idx){ materialSel = idx; }, materialSel);
-            y += 8;
-            rotulo(x, y, "TAMANHO DO PINCEL"); y += 18;
-            slider(x, y, cw, (pincelRaio - 2) / 26.0f, [this](float v){ pincelRaio = 2 + v * 26; });
-            y += 36;
-            rotulo(x, y, "FORCA"); y += 18;
-            slider(x, y, cw, pincelForca, [this](float v){ pincelForca = 0.08f + v * 0.92f; });
-            y += 40;
-            botaoAcao(x, y, cw/2 - 4, 38, "Preencher tudo", [this]{
+            y += 10;
+            y = controlesPincel(x, y, cw, true);
+            botaoAcao(x, y, cw/2 - 4, 42, "Preencher tudo", [this]{
                 empurrarDesfazer();
                 terreno.preencherMaterial(materialSel);
                 mapa.chaoTextura.clear();
             }, false, "paint");
-            botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 38, "Desfazer", [this]{ desfazer(); }, false, "arrow-back-up");
+            botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 42, "Desfazer", [this]{ desfazer(); }, false, "arrow-back-up");
         } else if (ferramenta == Ferramenta::Esculpir) {
-            const char* modos[] = {"Levantar", "Abaixar", "Suavizar", "Achatar"};
-            const char* iconesModo[] = {"arrow-up", "arrow-down", "waves", "minus"};
+            secao(x, y, cw, "GERADOR DE TERRENO"); y += 30;
+            const char* presets[] = {"Ilha", "Montanhas", "Vale", "Planicie"};
+            const char* presetIcones[] = {"world", "mountain", "waves", "leaf"};
             for (int i = 0; i < 4; i++) {
-                botaoAcao(x + (i % 2) * (cw/2 + 4), y + (i / 2) * 46, cw/2 - 4, 38, modos[i],
+                botaoAcao(x + (i % 2) * (cw/2 + 4), y + (i / 2) * 50, cw/2 - 4, 42,
+                          presets[i], [this, i]{ gerarTerrenoPreset(i); }, false, presetIcones[i]);
+            }
+            y += 104;
+            char seedBuf[64];
+            snprintf(seedBuf, sizeof seedBuf, "Seed atual: %d (muda a cada geracao)", geradorSeed);
+            rotuloCaber(x, y, cw, seedBuf); y += 30;
+            secao(x, y, cw, "ESCULPIR"); y += 30;
+            const char* modos[] = {"Levantar", "Abaixar", "Suavizar", "Achatar", "Plato"};
+            const char* iconesModo[] = {"arrow-up", "arrow-down", "waves", "minus", "stairs"};
+            for (int i = 0; i < 5; i++) {
+                float bw = (cw - 12) / 3;
+                botaoAcao(x + (i % 3) * (bw + 6), y + (i / 3) * 50, bw, 42, modos[i],
                           [this, i]{ modoEsculpir = i; }, modoEsculpir == i, iconesModo[i]);
             }
-            y += 100;
-            rotulo(x, y, "Arraste sobre o terreno para esculpir."); y += 30;
-            rotulo(x, y, "TAMANHO DO PINCEL"); y += 18;
-            slider(x, y, cw, (pincelRaio - 2) / 26.0f, [this](float v){ pincelRaio = 2 + v * 26; });
-            y += 36;
-            rotulo(x, y, "FORCA"); y += 18;
-            slider(x, y, cw, pincelForca, [this](float v){ pincelForca = 0.08f + v * 0.92f; });
-            y += 44;
+            y += 104;
+            rotuloCaber(x, y, cw, "Arraste sobre o terreno para esculpir."); y += 28;
+            y = controlesPincel(x, y, cw, true);
             campoNumero(x, y, cw, "Nivel da agua", mapa.ambiente.nivelAgua, 0.4f,
                         [this](float v){ mapa.ambiente.nivelAgua = clampf(v, -6, 20); });
-            y += 44;
-            botaoAcao(x, y, cw/2 - 4, 38, "Desfazer", [this]{ desfazer(); }, false, "arrow-back-up");
-            botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 38, "Zerar terreno", [this]{
+            y += 50;
+            botaoAcao(x, y, cw/2 - 4, 42, "Desfazer", [this]{ desfazer(); }, false, "arrow-back-up");
+            botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 42, "Zerar terreno", [this]{
                 empurrarDesfazer();
                 std::fill(mapa.alturas.begin(), mapa.alturas.end(), 0.0f);
                 terreno.alturasSujas = true;
             }, false, "eraser");
         } else if (ferramenta == Ferramenta::Objetos) {
-            botaoAcao(x, y, cw, 40, "Importar asset 3D", [this]{
+            secao(x, y, cw, "ESPALHAR NA NATUREZA"); y += 30;
+            const char* scatterNomes[] = {"Arvores", "Pinheiros", "Pedras", "Misto"};
+            for (int i = 0; i < 4; i++) {
+                botaoAcao(x + (i % 2) * (cw/2 + 4), y + (i / 2) * 50, cw/2 - 4, 42,
+                          scatterNomes[i], [this, i]{ espalharObjetos(i); }, false, "trees");
+            }
+            y += 104;
+            char buf[32];
+            snprintf(buf, sizeof buf, "%d", scatterQtd);
+            ajusteSlider(x, y, cw, "QUANTIDADE", buf, (scatterQtd - 5) / 145.0f,
+                         [this](float v){ scatterQtd = 5 + (int)(v * 145); });
+            y += 58;
+            snprintf(buf, sizeof buf, "%.0f", scatterRaio);
+            ajusteSlider(x, y, cw, "RAIO AO REDOR DA CAMERA", buf, (scatterRaio - 10) / 54.0f,
+                         [this](float v){ scatterRaio = 10 + v * 54; });
+            y += 58;
+            int nEsp = contarEspalhados();
+            botaoAcao(x, y, cw, 40,
+                      nEsp > 0 ? ("Limpar espalhados (" + std::to_string(nEsp) + ")")
+                               : std::string("Limpar espalhados"),
+                      [this]{ limparEspalhados(); }, false, "trash");
+            y += 52;
+            secao(x, y, cw, "BIBLIOTECA (TOQUE PARA ADICIONAR)"); y += 30;
+            float alturaGrade = std::max(80.0f, fimY - y - 100);
+            y = gradeObjetos(x, y, cw, alturaGrade);
+            y += 10;
+            botaoAcao(x, y, cw/2 - 4, 42, "Asset 3D", [this]{
                 if (plat.abrirSeletor) plat.abrirSeletor("asset");
             }, false, "file-import");
-            y += 46;
-            rotulo(x, y, "OBJ, STL e GLB do aparelho."); y += 28;
-            // biblioteca em grade rolável
-            float alturaGrade = h - (y - y0) - 120;
-            y = gradeObjetos(x, y, cw, alturaGrade);
-            y += 8;
-            botaoAcao(x, y, cw, 38, "Importar textura (imagem)", [this]{
+            botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 42, "Textura", [this]{
                 if (plat.abrirSeletor) plat.abrirSeletor("textura");
             }, false, "photo");
         } else if (ferramenta == Ferramenta::Ambiente) {
-            rotulo(x, y, "HORA DO DIA"); y += 18;
-            slider(x, y, cw, mapa.ambiente.hora / 24.0f,
-                   [this](float v){ mapa.ambiente.hora = v * 24.0f; });
-            y += 34;
             char buf[64];
             int hh = (int)mapa.ambiente.hora, mm = (int)((mapa.ambiente.hora - hh) * 60);
             snprintf(buf, sizeof buf, "%02d:%02d", hh, mm);
-            rend.uiTexto(x, y, buf, tema::tamanhoFonteTitulo(), tema::texto());
-            y += 34;
-            rotulo(x, y, "CLIMA / PRESETS"); y += 22;
+            ajusteSlider(x, y, cw, "HORA DO DIA", buf, mapa.ambiente.hora / 24.0f,
+                         [this](float v){ mapa.ambiente.hora = v * 24.0f; });
+            y += 66;
+            secao(x, y, cw, "CLIMA / PRESETS"); y += 30;
             struct Preset { const char* id; const char* nome; float hora; };
             const Preset presets[] = {
                 {"dia", "Dia ensolarado", 10.5f}, {"por_do_sol", "Por do sol", 17.8f},
                 {"noite", "Noite", 22.5f}, {"chuva", "Chuva", 15.0f},
                 {"neve", "Neve", 11.0f}, {"vulcao", "Vulcao", 19.5f},
             };
-            for (auto& p : presets) {
-                botaoAcao(x, y, cw, 36, p.nome, [this, p]{
-                    mapa.ambiente.clima = p.id; mapa.ambiente.hora = p.hora;
-                }, mapa.ambiente.clima == p.id, "cloud");
-                y += 42;
+            for (auto& pr : presets) {
+                botaoAcao(x, y, cw, 42, pr.nome, [this, pr]{
+                    mapa.ambiente.clima = pr.id; mapa.ambiente.hora = pr.hora;
+                }, mapa.ambiente.clima == pr.id, "cloud");
+                y += 50;
             }
-            y += 6;
-            rotulo(x, y, "NEVOA"); y += 18;
-            slider(x, y, cw, mapa.ambiente.nevoa, [this](float v){ mapa.ambiente.nevoa = v; });
-            y += 36;
-            rotulo(x, y, "BRILHO"); y += 18;
-            slider(x, y, cw, (mapa.ambiente.brilho - 0.4f) / 1.4f,
-                   [this](float v){ mapa.ambiente.brilho = 0.4f + v * 1.4f; });
-            y += 40;
+            y += 8;
+            snprintf(buf, sizeof buf, "%.0f%%", mapa.ambiente.nevoa * 100);
+            ajusteSlider(x, y, cw, "NEVOA", buf, mapa.ambiente.nevoa,
+                         [this](float v){ mapa.ambiente.nevoa = v; });
+            y += 58;
+            snprintf(buf, sizeof buf, "%.2f", mapa.ambiente.brilho);
+            ajusteSlider(x, y, cw, "BRILHO", buf, (mapa.ambiente.brilho - 0.4f) / 1.4f,
+                         [this](float v){ mapa.ambiente.brilho = 0.4f + v * 1.4f; });
+            y += 66;
             campoNumero(x, y, cw, "Nivel da agua", mapa.ambiente.nivelAgua, 0.4f,
                         [this](float v){ mapa.ambiente.nivelAgua = clampf(v, -6, 20); });
         }
@@ -962,9 +1199,9 @@ private:
     float gradeMateriais(float x, float y, float w, float alturaDisp, float& rolagem,
                          std::function<void(int)> aoEscolher, int selecionadoIdx) {
         const auto& mats = materiais();
-        int colunas = 3;
+        int colunas = std::max(2, std::min(5, (int)(w / 92)));
         float celW = (w - (colunas - 1) * 6) / colunas;
-        float celH = 62;
+        float celH = 66;
         int linhas = ((int)mats.size() + colunas - 1) / colunas;
         float conteudoH = linhas * (celH + 6);
         rolagem = clampf(rolagem, 0, std::max(0.0f, conteudoH - alturaDisp));
@@ -981,7 +1218,9 @@ private:
             if (i == selecionadoIdx) rend.uiBorda(cx - 2, cy - 2, celW + 4, celH + 4, tema::acento(), 2.5f);
             else rend.uiBorda(cx, cy, celW, celH, tema::borda(), 1.0f);
             rend.uiRetangulo(cx, cy + 34, celW, celH - 34, tema::fundoBotao());
-            rend.uiTexto(cx + 5, cy + 40, mats[i].nome, 11.5f, tema::texto());
+            float nf = 11.5f;
+            std::string nome = textoCaber(mats[i].nome, celW - 8, nf);
+            rend.uiTexto(cx + (celW - rend.larguraTexto(nome, nf)) / 2, cy + 43, nome, nf, tema::texto());
             hits.push_back({cx, cy, celW, celH, [aoEscolher, i]{ aoEscolher(i); }, nullptr});
         }
         return y + alturaDisp;
@@ -998,8 +1237,8 @@ private:
             std::string nome = mapa.assets[i].nome;
             itens.push_back({"Asset: " + nome, [this, i, nome]{ adicionarObjeto("asset", nome, (int)i); }});
         }
-        int colunas = 2;
-        float celW = (w - 6) / colunas, celH = 44;
+        int colunas = std::max(2, std::min(4, (int)(w / 128)));
+        float celW = (w - (colunas - 1) * 6) / colunas, celH = 46;
         int linhas = ((int)itens.size() + colunas - 1) / colunas;
         float conteudoH = linhas * (celH + 6);
         rolagemObjetos = clampf(rolagemObjetos, 0, std::max(0.0f, conteudoH - alturaDisp));
@@ -1013,11 +1252,12 @@ private:
     }
 
     void desenharPainelDireito(float W, float H) {
-        float w = tema::larguraPainel();
+        float w = larguraDir;
         float x0 = W - w;
         float y0 = tema::alturaBarraTopo();
-        painelBase(x0, y0, w, H - y0, "Explorer");
-        float x = x0 + 12, y = y0 + 46, cw = w - 24;
+        painelBase(x0, y0, w, H - y0 - 30, "Explorer");
+        botaoRecolher(x0 + w - 44, y0, ">>", [this]{ painelDireito = false; });
+        float x = x0 + 14, y = y0 + 54, cw = w - 28;
         // lista de objetos
         float listaH = std::min(230.0f, (H - y0) * 0.36f);
         rend.uiRetangulo(x, y, cw, listaH, tema::fundoCampo());
@@ -1033,14 +1273,14 @@ private:
                 rend.uiRetangulo(x + 1, iy, cw - 2, itemH, tema::fundoSelecionado());
                 rend.uiRetangulo(x + 1, iy, 3, itemH, tema::selecao3d());
             }
-            rend.uiTexto(x + 10, iy + 10, o.nome,
-                         tema::tamanhoFonte(),
-                         tema::texto());
+            rend.uiTexto(x + 12, iy + (itemH - tema::tamanhoFonte()) / 2,
+                         textoCaber(o.nome, cw - 24, tema::tamanhoFonte()),
+                         tema::tamanhoFonte(), tema::texto());
             int id = o.id;
             hits.push_back({x, iy, cw, itemH, [this, id]{ selId = id; }, nullptr});
         }
-        y += listaH + 14;
-        rotulo(x, y, "PROPRIEDADES"); y += 24;
+        y += listaH + 16;
+        secao(x, y, cw, "PROPRIEDADES"); y += 30;
         auto* o = selecionado();
         if (!o) {
             rotulo(x, y, "Selecione um objeto."); y += 22;
@@ -1055,17 +1295,19 @@ private:
             return;
         }
         // nome (toque abre diálogo de texto da plataforma)
-        rend.uiRetangulo(x, y, cw, 36, tema::fundoCampo());
-        rend.uiBorda(x, y, cw, 36, tema::borda(), 1.0f);
-        rend.uiTexto(x + 10, y + 10, o->nome, tema::tamanhoFonte(), tema::texto());
-        hits.push_back({x, y, cw, 36, [this]{
+        rend.uiRetangulo(x, y, cw, 40, tema::fundoCampo());
+        rend.uiBorda(x, y, cw, 40, tema::borda(), 1.0f);
+        rend.uiTexto(x + 12, y + (40 - tema::tamanhoFonte()) / 2,
+                     textoCaber(o->nome, cw - 24, tema::tamanhoFonte()),
+                     tema::tamanhoFonte(), tema::texto());
+        hits.push_back({x, y, cw, 40, [this]{
             if (plat.pedirTexto && selecionado())
                 plat.pedirTexto(2, "Nome do objeto", selecionado()->nome);
         }, nullptr});
-        y += 46;
-        campoNumero(x, y, cw, "Pos X", o->pos.x, 1.0f, [this](float v){ if (auto* s = selecionado()) s->pos.x = v; }); y += 40;
-        campoNumero(x, y, cw, "Pos Z", o->pos.z, 1.0f, [this](float v){ if (auto* s = selecionado()) s->pos.z = v; }); y += 40;
-        campoNumero(x, y, cw, "Altura", o->pos.y, 0.5f, [this](float v){ if (auto* s = selecionado()) s->pos.y = v; }); y += 40;
+        y += 52;
+        campoNumero(x, y, cw, "Pos X", o->pos.x, 1.0f, [this](float v){ if (auto* s = selecionado()) s->pos.x = v; }); y += 46;
+        campoNumero(x, y, cw, "Pos Z", o->pos.z, 1.0f, [this](float v){ if (auto* s = selecionado()) s->pos.z = v; }); y += 46;
+        campoNumero(x, y, cw, "Altura", o->pos.y, 0.5f, [this](float v){ if (auto* s = selecionado()) s->pos.y = v; }); y += 46;
         campoNumero(x, y, cw, "Rotacao Y", o->rot.y, 15.0f, [this](float v){ if (auto* s = selecionado()) s->rot.y = v; }, "%.0f"); y += 40;
         campoNumero(x, y, cw, "Escala X", o->escala.x, 0.25f, [this](float v){ if (auto* s = selecionado()) s->escala.x = clampf(v, 0.1f, 20); }, "%.2f"); y += 40;
         campoNumero(x, y, cw, "Escala Y", o->escala.y, 0.25f, [this](float v){ if (auto* s = selecionado()) s->escala.y = clampf(v, 0.1f, 20); }, "%.2f"); y += 40;
@@ -1097,7 +1339,7 @@ private:
     }
 
     void desenharMenuExportar(float W, float H) {
-        float w = 420, h = 330;
+        float w = std::min(480.0f, W - 60), h = std::min(370.0f, H - 60);
         float x = (W - w) / 2, y = (H - h) / 2;
         painelBase(x, y, w, h, "Exportar mapa");
         float cx = x + 18, cy = y + 52, cw = w - 36;
@@ -1115,7 +1357,7 @@ private:
     }
 
     void desenharMenuMapas(float W, float H) {
-        float w = 440, h = 400;
+        float w = std::min(500.0f, W - 60), h = std::min(440.0f, H - 60);
         float x = (W - w) / 2, y = (H - h) / 2;
         painelBase(x, y, w, h, "Meus mapas");
         float cx = x + 18, cy = y + 52, cw = w - 36;
@@ -1158,17 +1400,18 @@ private:
     }
 
     void desenharBarraStatus(float W, float H) {
-        float h = 28, y = H - h;
+        float h = 30, y = H - h;
         rend.uiRetangulo(0, y, W, h, tema::fundoPainel());
         rend.uiRetangulo(0, y, W, 1, tema::borda());
         std::string txt = mapa.nome + "  -  " + std::to_string(mapa.objetos.size()) + " objetos";
         if (auto* o = selecionado()) txt += "  -  selecionado: " + o->nome;
-        txt += "  -  autosave ativo";
-        rend.uiTexto(12, y + 7, txt, tema::tamanhoFontePequena(), tema::textoFraco());
+        txt += "  -  autosave ativo  -  arraste a borda das abas para redimensionar";
+        float f = tema::tamanhoFontePequena();
+        rend.uiTexto(14, y + (h - f) / 2, textoCaber(txt, W - 28, f), f, tema::textoFraco());
     }
 
     void desenharCompasso(float W) {
-        float cx = W - (painelDireito ? tema::larguraPainel() + 44 : 44);
+        float cx = W - (painelDireito ? larguraDir + 52 : 52);
         float cy = tema::alturaBarraTopo() + 44;
         rend.uiCirculo(cx, cy, 30, {0,0,0,0.28f});
         float yaw = deg2rad(camYaw);
@@ -1189,21 +1432,23 @@ private:
     }
 
     void desenharUiPlay(float W, float H) {
-        botaoAcao(14, 12, 130, 44, "Parar", [this]{ modoPlay = false; }, false, "player-stop");
+        botaoAcao(16, 14, 150, 52, "Parar", [this]{ modoPlay = false; }, false, "player-stop");
         // joystick
-        float jx = 110, jy = H - 120, jr = 62;
+        float jx = 120, jy = H - 130, jr = 68;
         rend.uiCirculo(jx, jy, jr, {1,1,1,0.14f});
         rend.uiCirculo(jx + joystick.x * 34, jy + joystick.y * 34, 30, {1,1,1,0.30f});
         hits.push_back({jx - jr, jy - jr, jr * 2, jr * 2, nullptr,
             [this, jx, jy](float){ (void)jx; (void)jy; }});
         // botão pular
-        rend.uiCirculo(W - 100, H - 110, 44, {1,1,1,0.20f});
-        rend.uiTexto(W - 100 - rend.larguraTexto("PULAR", 14) / 2, H - 117, "PULAR", 14, tema::texto());
-        hits.push_back({W - 144, H - 154, 88, 88, [this]{ puloPedido = true; }, nullptr});
+        rend.uiCirculo(W - 110, H - 120, 50, {1,1,1,0.20f});
+        rend.uiTexto(W - 110 - rend.larguraTexto("PULAR", 15) / 2, H - 128, "PULAR", 15, tema::texto());
+        hits.push_back({W - 160, H - 170, 100, 100, [this]{ puloPedido = true; }, nullptr});
         if (avisoTempo > 0 && !aviso.empty()) {
-            float w = rend.larguraTexto(aviso, tema::tamanhoFonte()) + 28;
-            rend.uiRetangulo((W - w) / 2, 14, w, 40, tema::fundoPainel2());
-            rend.uiTexto((W - w) / 2 + 14, 26, aviso, tema::tamanhoFonte(), tema::texto());
+            float f = tema::tamanhoFonte();
+            std::string txt = textoCaber(aviso, W - 120, f);
+            float w = rend.larguraTexto(txt, f) + 36;
+            rend.uiRetangulo((W - w) / 2, 14, w, 44, tema::fundoPainel2());
+            rend.uiTexto((W - w) / 2 + 18, 14 + (44 - f) / 2, txt, f, tema::texto());
         }
     }
 
@@ -1228,8 +1473,9 @@ private:
         glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(prog);
         for (auto& ic : iconesUi) {
-            float x0 = ic.x / rend.largura * 2 - 1, x1 = (ic.x + ic.w) / rend.largura * 2 - 1;
-            float y0 = 1 - ic.y / rend.altura * 2, y1 = 1 - (ic.y + ic.h) / rend.altura * 2;
+            float esc = rend.uiEscala;
+            float x0 = ic.x * esc / rend.largura * 2 - 1, x1 = (ic.x + ic.w) * esc / rend.largura * 2 - 1;
+            float y0 = 1 - ic.y * esc / rend.altura * 2, y1 = 1 - (ic.y + ic.h) * esc / rend.altura * 2;
             float verts[] = {x0,y0,0,0, x1,y0,1,0, x1,y1,1,1, x0,y0,0,0, x1,y1,1,1, x0,y1,0,1};
             GLuint vao, vbo;
             glGenVertexArrays(1, &vao); glGenBuffers(1, &vbo);
@@ -1270,7 +1516,9 @@ private:
 public:
     // ---------------- toque ----------------
     // acao: 0 desceu, 1 moveu, 2 subiu, 3 cancelou
-    void toque(int acao, int id, float x, float y) {
+    void toque(int acao, int id, float xFis, float yFis) {
+        // toque chega em pixels fisicos; toda a UI/cena usa unidades logicas
+        float x = xFis / rend.uiEscala, y = yFis / rend.uiEscala;
         if (acao == 0) {
             Toque t; t.id = id; t.x = t.xIni = x; t.y = t.yIni = y;
             // UI primeiro (último hit desenhado tem prioridade)
@@ -1297,12 +1545,14 @@ public:
             t->x = x; t->y = y;
             if (sliderAtivo && t->naUi) { sliderAtivo(x); return; }
             if (t->naUi) {
-                // rolagem vertical de listas/painéis
-                if (x < tema::larguraPainel()) {
+                // rolagem vertical de listas/painéis (larguras atuais das abas)
+                float colW = tema::larguraColunaModos();
+                if (painelEsquerdo && x >= colW && x < colW + larguraEsq) {
                     rolagemMateriais = std::max(0.0f, rolagemMateriais - dy);
                     rolagemObjetos = std::max(0.0f, rolagemObjetos - dy);
-                } else if (x > rend.largura - tema::larguraPainel()) {
+                } else if (painelDireito && x > rend.larguraUi() - larguraDir) {
                     rolagemExplorer = std::max(0.0f, rolagemExplorer - dy);
+                    rolagemMateriais = std::max(0.0f, rolagemMateriais - dy);
                 }
                 return;
             }
@@ -1342,12 +1592,12 @@ private:
     }
 
     void moverPlay(float dx, float dy, float x, float y) {
-        float jx = 110, jy = rend.altura - 120;
+        float jx = 120, jy = rend.alturaUi() - 130;
         // toque perto do joystick controla o movimento; longe gira a câmera
         float distJoy = std::sqrt((x - jx) * (x - jx) + (y - jy) * (y - jy));
-        if (distJoy < 130) {
-            joystick.x = clampf((x - jx) / 55.0f, -1, 1);
-            joystick.y = clampf((y - jy) / 55.0f, -1, 1);
+        if (distJoy < 140) {
+            joystick.x = clampf((x - jx) / 60.0f, -1, 1);
+            joystick.y = clampf((y - jy) / 60.0f, -1, 1);
         } else {
             jogadorYaw -= dx * 0.35f;
             camPitch = clampf(camPitch + dy * 0.25f, 5, 70);
@@ -1415,13 +1665,16 @@ private:
 
     void aplicarPincel(Vec3 ponto) {
         if (ferramenta == Ferramenta::Pintar) {
-            terreno.pintarCirculo(ponto.x, ponto.z, pincelRaio, materialSel, pincelForca);
+            if (modoCaminho) terreno.suavizarCaminho(ponto.x, ponto.z, pincelRaio);
+            terreno.pintarCirculo(ponto.x, ponto.z, pincelRaio, materialSel,
+                                  modoCaminho ? 1.0f : pincelForca,
+                                  pincelForma, pincelSuavidade);
             mapa.chaoTextura.clear();
         } else if (ferramenta == Ferramenta::Esculpir) {
             float alvo = terreno.alturaEm(ponto.x, ponto.z);
             terreno.esculpir(ponto.x, ponto.z, pincelRaio,
                              pincelForca * (modoEsculpir <= 1 ? 1.6f : 1.0f),
-                             modoEsculpir, alvo);
+                             modoEsculpir, alvo, pincelForma, pincelSuavidade);
         }
     }
 

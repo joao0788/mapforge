@@ -72,7 +72,10 @@ struct AmbienteRender {
 
 class Renderer {
 public:
-    int largura = 1, altura = 1;
+    int largura = 1, altura = 1;   // pixels fisicos da tela
+    float uiEscala = 1.0f;         // unidades logicas de UI -> pixels
+    float larguraUi() const { return largura / uiEscala; }
+    float alturaUi() const { return altura / uiEscala; }
     float tempo = 0;
     AmbienteRender amb;
 
@@ -258,6 +261,7 @@ public:
     struct UiVert { float x, y, r, g, b, a; };
     std::vector<UiVert> uiVerts;
     void uiRetangulo(float x, float y, float w, float h, Color c) {
+        x *= uiEscala; y *= uiEscala; w *= uiEscala; h *= uiEscala;
         float x0 = x / largura * 2 - 1, x1 = (x + w) / largura * 2 - 1;
         float y0 = 1 - y / altura * 2, y1 = 1 - (y + h) / altura * 2;
         UiVert v[6] = {{x0,y0,c.r,c.g,c.b,c.a},{x1,y0,c.r,c.g,c.b,c.a},{x1,y1,c.r,c.g,c.b,c.a},
@@ -273,20 +277,27 @@ public:
         for (int i = 0; i < seg; i++) {
             float a0 = i * 6.2831853f / seg, a1 = (i + 1) * 6.2831853f / seg;
             auto P = [&](float px, float py) {
-                return UiVert{px / largura * 2 - 1, 1 - py / altura * 2, c.r, c.g, c.b, c.a};
+                return UiVert{px * uiEscala / largura * 2 - 1,
+                              1 - py * uiEscala / altura * 2, c.r, c.g, c.b, c.a};
             };
             uiVerts.push_back(P(cx, cy));
             uiVerts.push_back(P(cx + std::cos(a0) * raio, cy + std::sin(a0) * raio));
             uiVerts.push_back(P(cx + std::cos(a1) * raio, cy + std::sin(a1) * raio));
         }
     }
+    // Metrica unica da fonte: glifo 5px de largura, avanco 5.8px,
+    // pixel = tamanho/6.5. larguraTexto e uiTexto usam a MESMA conta,
+    // entao texto medido nunca vaza do botao/painel.
+    static float avancoFonte(float tamanho) { return tamanho / 6.5f * 5.8f; }
     float larguraTexto(const std::string& s, float tamanho) {
-        return (float)s.size() * tamanho * 0.62f;
+        if (s.empty()) return 0;
+        float px = tamanho / 6.5f;
+        return (float)s.size() * avancoFonte(tamanho) - (avancoFonte(tamanho) - 5 * px);
     }
-    // Texto com fonte bitmap 5x7 própria (maiúsculas; acentos removidos)
+    // Texto com fonte bitmap 5x6 própria (maiúsculas; acentos removidos)
     void uiTexto(float x, float y, const std::string& texto, float tamanho, Color c) {
-        float px = tamanho / 6.0f;         // tamanho de cada pixel da fonte
-        float avanco = px * 6.0f;
+        float px = tamanho / 6.5f;         // tamanho de cada pixel da fonte
+        float avanco = avancoFonte(tamanho);
         float cx = x;
         for (char chRaw : texto) {
             char ch = chRaw;
