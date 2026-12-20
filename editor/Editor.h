@@ -1223,6 +1223,7 @@ private:
                 "uniform sampler2D uTex; uniform vec4 uCor; out vec4 frag;\n"
                 "void main(){ vec4 t=texture(uTex,vUv); frag=vec4(uCor.rgb, t.a*uCor.a); }");
         }
+        glDisable(GL_CULL_FACE);
         glDisable(GL_DEPTH_TEST);
         glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glUseProgram(prog);
@@ -1247,6 +1248,7 @@ private:
         }
         glDisable(GL_BLEND);
         glEnable(GL_DEPTH_TEST);
+        glEnable(GL_CULL_FACE);
         iconesUi.clear();
     }
 
