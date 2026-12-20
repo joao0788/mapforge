@@ -5,8 +5,11 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p android/app/src/main/assets/icons android/app/src/main/res/drawable
 for f in android/app/src/main/assets/icons-b64/*.png.b64; do
-  base64 -d "$f" > "android/app/src/main/assets/icons/$(basename "$f" .b64)"
+  base=$(basename "$f" .b64)
+  if [ "$base" = "ic_launcher.png" ]; then
+    base64 -d "$f" > android/app/src/main/res/drawable/ic_launcher.png
+  else
+    base64 -d "$f" > "android/app/src/main/assets/icons/$base"
+  fi
 done
-base64 -d android/app/src/main/res/drawable/ic_launcher.png.b64 \
-  > android/app/src/main/res/drawable/ic_launcher.png
 echo "Ícones decodificados."
