@@ -1,0 +1,1449 @@
+// MAPFORGE — editor de mapas (estado, cena, interface e toque).
+// Interface profissional de ferramenta (Studio/Blender/Unity), tema isolado
+// em Theme.h e ícones PNG open-source carregados de assets/icons/.
+#pragma once
+#include "../engine/Renderer.h"
+#include "Objects.h"
+#include "Importers.h"
+#include "Export.h"
+#include "Theme.h"
+#include <functional>
+#include <fstream>
+#include <filesystem>
+#include <unordered_map>
+#include <algorithm>
+#include <cstring>
+
+namespace mf {
+
+// Ponte com a plataforma (Android): seletor de arquivos, Downloads, diálogos.
+struct Plataforma {
+    std::function<void(const std::string& tipo)> abrirSeletor;   // asset|textura|mapa
+    std::function<void(const std::string& caminho)> salvarDownloads;
+    std::function<void(int id, const std::string& titulo, const std::string& inicial)> pedirTexto;
+    std::function<void(const std::string& msg)> toast;
+};
+
+enum class Ferramenta { Mover, Pintar, Esculpir, Objetos, Ambiente };
+
+class Editor {
+public:
+    Plataforma plat;
+    std::string pastaArquivos; // diretório privado do app
+
+    void inicializar(const std::string& pasta) {
+        pastaArquivos = pasta;
+        rend.inicializar();
+        terreno.mapa = &mapa;
+        // tenta restaurar o autosave; senão cria o mapa de exemplo
+        if (!carregarArquivo(pastaArquivos + "/autosave.json", false)) {
+            mapaLimpo();
+        }
+        reconstruirTerreno();
+        atualizarAmbiente();
+    }
+
+    void redimensionar(int w, int h) { rend.largura = w; rend.altura = h; }
+
+    // Ícone PNG (assets/icons) entregue pela plataforma já decodificado
+    void registrarIcone(const std::string& nome, const uint8_t* rgba, int w, int h) {
+        icones[nome] = rend.criarTextura(rgba, w, h, false);
+    }
+
+    void importarAssetBytes(const std::string& nomeArquivo, const std::vector<uint8_t>& dados) {
+        CustomMesh mesh; std::string erro;
+        if (!importarAsset(dados, nomeArquivo, mesh, erro)) {
+            avisar("Erro ao importar: " + erro);
+            return;
+        }
+        mapa.assets.push_back(mesh);
+        int idx = (int)mapa.assets.size() - 1;
+        adicionarObjeto("asset", mesh.nome, idx);
+        avisar("Asset importado: " + mesh.nome);
+    }
+
+    void importarTexturaPixels(const std::string& nome, const uint8_t* rgba, int w, int h) {
+        // reduz para no máximo 512x512 (amostragem simples)
+        int passo = 1;
+        while (w / passo > 512 || h / passo > 512) passo++;
+        MapData::ImgTex im; im.nome = nome; im.w = w / passo; im.h = h / passo;
+        im.rgba.resize((size_t)im.w * im.h * 4);
+        for (int j = 0; j < im.h; j++)
+            for (int i = 0; i < im.w; i++)
+                memcpy(&im.rgba[((size_t)j * im.w + i) * 4],
+                       rgba + ((size_t)(j * passo) * w + i * passo) * 4, 4);
+        for (auto& e : mapa.imagens) if (e.nome == nome) { e = im; goto fim; }
+        mapa.imagens.push_back(im);
+    fim:
+        texImagens.erase("img:" + nome);
+        avisar("Textura importada: " + nome);
+        if (MapObject* o = selecionado()) { o->textura = "img:" + nome; }
+    }
+
+    void importarMapaJson(const std::string& conteudo) {
+        MapData novo;
+        if (mapaDeJson(conteudo, novo)) {
+            mapa = std::move(novo);
+            terreno.mapa = &mapa;
+            terreno.alturasSujas = terreno.pinturaSuja = true;
+            selId = -1; limparCaches();
+            avisar("Mapa importado: " + mapa.nome);
+        } else avisar("Arquivo de mapa invalido");
+    }
+
+    void textoRecebido(int id, const std::string& texto) {
+        if (texto.empty()) return;
+        if (id == 1) { mapa.nome = texto; avisar("Mapa: " + texto); }
+        else if (id == 2) { if (auto* o = selecionado()) o->nome = texto; }
+    }
+
+    // ---------------- frame ----------------
+    void frame(float dt) {
+        rend.tempo += dt;
+        if (terreno.alturasSujas) reconstruirTerreno();
+        if (terreno.pinturaSuja) atualizarPintura();
+        atualizarAmbiente();
+        if (modoPlay) atualizarPlay(dt);
+        atualizarParticulas(dt);
+        desenharCena();
+        desenharInterface(dt);
+        rend.uiDesenhar();
+        desenharIconesUi();
+        if (avisoTempo > 0) avisoTempo -= dt;
+        autosaveTimer += dt;
+        if (autosaveTimer > 20.0f) { autosaveTimer = 0; salvarAutosave(); }
+    }
+
+private:
+    Renderer rend;
+    MapData mapa;
+    Terrain terreno;
+    Ferramenta ferramenta = Ferramenta::Mover;
+    bool modoPlay = false;
+    bool painelDireito = true;
+    bool menuExportar = false;
+    bool menuMapas = false;
+    int selId = -1;
+    // câmera orbital
+    float camYaw = 35, camPitch = 38, camDist = 85;
+    Vec3 camAlvo{0, 2, 0};
+    // pincel
+    int materialSel = 0;
+    int modoEsculpir = 0; // 0 levantar 1 abaixar 2 suavizar 3 achatar
+    float pincelRaio = 9, pincelForca = 0.55f;
+    // desfazer
+    struct Snapshot { std::vector<float> alturas; std::vector<uint8_t> pintura; };
+    std::vector<Snapshot> desfazerPilha;
+    std::vector<Snapshot> refazerPilha;
+    // caches GPU
+    GpuMesh malhaTerreno;
+    GLuint texPintura = 0;
+    std::unordered_map<std::string, GpuMesh> malhasObjetos;
+    std::unordered_map<std::string, Vec3> limitesObjetos; // mn/mx empacotados por chave+":mn"
+    std::unordered_map<int, GpuMesh> malhasAssets;
+    std::unordered_map<std::string, GLuint> texImagens;
+    std::unordered_map<std::string, GLuint> icones;
+    GpuMesh malhaPersonagem;
+    bool personagemPronto = false;
+    // play
+    Vec3 jogadorPos{0, 5, 18}, jogadorVel{0,0,0};
+    float jogadorYaw = 180;
+    Vec2 joystick{0,0};
+    bool puloPedido = false;
+    // partículas de clima
+    std::vector<Vec3> particulas;
+    // UI
+    struct Hit { float x, y, w, h; std::function<void()> acao; std::function<void(float)> arrastar; };
+    std::vector<Hit> hits;
+    struct IconeUi { GLuint tex; float x, y, w, h; Color cor; };
+    std::vector<IconeUi> iconesUi;
+    std::string aviso;
+    float avisoTempo = 0;
+    float autosaveTimer = 0;
+    float rolagemExplorer = 0, rolagemObjetos = 0, rolagemMateriais = 0;
+    // toque
+    struct Toque { int id = -1; float x = 0, y = 0, xIni = 0, yIni = 0; bool naUi = false; };
+    std::vector<Toque> toques;
+    int arrastandoObjeto = -1;
+    Vec3 arrastoOffset{0,0,0};
+    bool pintando = false;
+    Vec3 ultimoPontoPincel{0,0,0};
+    float pincaDist = 0;
+    std::function<void(float)> sliderAtivo;
+    float sliderX = 0, sliderW = 1;
+
+    void avisar(const std::string& msg) {
+        aviso = msg; avisoTempo = 3.2f;
+        if (plat.toast) plat.toast(msg);
+    }
+
+    MapObject* selecionado() {
+        for (auto& o : mapa.objetos) if (o.id == selId) return &o;
+        return nullptr;
+    }
+
+    // Projeto novo LIMPO (direcao do Joao): terreno plano com grade, ceu,
+    // luz e spawn. Nada de mapa de exemplo na tela inicial.
+    void mapaLimpo() {
+        mapa = MapData();
+        terreno.mapa = &mapa;
+        int n = mapa.terrenoN;
+        mapa.alturas.assign(n * n, 0.0f);
+        int pn = mapa.pinturaN;
+        mapa.pintura.assign(pn * pn * 4, 255);
+        terreno.preencherMaterial(indiceMaterial("grama"));
+        MapObject spawn; spawn.id = mapa.proximoId++;
+        spawn.tipo = "spawn"; spawn.nome = "Spawn"; spawn.pos = {0, 0, 14};
+        mapa.objetos.push_back(spawn);
+        MapObject luz; luz.id = mapa.proximoId++;
+        luz.tipo = "luz"; luz.nome = "Luz"; luz.pos = {8, 0, -6};
+        mapa.objetos.push_back(luz);
+        selId = -1;
+        terreno.alturasSujas = terreno.pinturaSuja = true;
+    }
+    void abrirExemplo() {
+        mapa = MapData();
+        terreno.mapa = &mapa;
+        terreno.inicializarPadrao();
+        mapa.nome = "Exemplo";
+        mapaExemplo();
+        selId = -1;
+        limparCaches();
+        avisar("Mapa de exemplo aberto");
+    }
+
+    void mapaExemplo() {
+        auto add = [&](const char* tipo, const char* nome, float x, float z, float rotY = 0, float esc = 1) {
+            MapObject o; o.id = mapa.proximoId++; o.tipo = tipo; o.nome = nome;
+            o.pos = {x, 0, z}; o.rot = {0, rotY, 0}; o.escala = {esc, esc, esc};
+            mapa.objetos.push_back(o);
+        };
+        add("casa", "Casa", -14, -10, 25);
+        add("arvore", "Arvore", -24, -2); add("arvore", "Arvore", -6, -20, 0, 1.2f);
+        add("arvore", "Arvore", 6, -14); add("pinheiro", "Pinheiro", -30, -18, 0, 1.3f);
+        add("pinheiro", "Pinheiro", 16, -24);
+        add("palmeira", "Palmeira", 18, 12, 40); add("palmeira", "Palmeira", 34, 28, -30);
+        add("palmeira", "Palmeira", 12, 30, 90);
+        add("pedra", "Pedra", 2, 6); add("pedra", "Pedra", -18, 14, 0, 1.4f);
+        add("cerca", "Cerca", -14, 2, 0); add("cerca", "Cerca", -8, 2, 0);
+        add("caixa", "Caixa", -9, -4); add("barril", "Barril", -19, -5);
+        add("poste", "Poste", -2, 16); add("luz", "Luz", -14, -2);
+        add("spawn", "Spawn", 0, 18);
+        add("torre", "Torre", -38, -34, 15);
+        add("cristal", "Cristal", 30, -6);
+    }
+
+    void limparCaches() {
+        for (auto& kv : malhasAssets) kv.second.liberar();
+        malhasAssets.clear();
+        for (auto& kv : texImagens) glDeleteTextures(1, &kv.second);
+        texImagens.clear();
+        reconstruirTerreno();
+    }
+
+    // ---------------- terreno / cena ----------------
+    void reconstruirTerreno() {
+        int n = mapa.terrenoN;
+        MeshData m;
+        float T = mapa.terrenoTamanho;
+        for (int j = 0; j < n; j++)
+            for (int i = 0; i < n; i++) {
+                float x = -T/2 + i * terreno.passo();
+                float z = -T/2 + j * terreno.passo();
+                float h = mapa.alturas[j * n + i];
+                float e = terreno.passo();
+                float hx = terreno.alturaEm(x + e, z) - terreno.alturaEm(x - e, z);
+                float hz = terreno.alturaEm(x, z + e) - terreno.alturaEm(x, z - e);
+                Vec3 nrm = Vec3{-hx, 2 * e, -hz}.normalized();
+                m.vertices.push_back({x, h, z, nrm.x, nrm.y, nrm.z,
+                                      (x + T/2) / T, (z + T/2) / T, 1, 1, 1});
+            }
+        for (int j = 0; j < n - 1; j++)
+            for (int i = 0; i < n - 1; i++) {
+                uint32_t a = j * n + i, b = a + 1, c = a + n, d = c + 1;
+                m.indices.insert(m.indices.end(), {a, c, b, b, c, d});
+            }
+        malhaTerreno.enviar(m);
+        terreno.alturasSujas = false;
+    }
+    void atualizarPintura() {
+        if (!texPintura) {
+            texPintura = rend.criarTextura(mapa.pintura.data(), mapa.pinturaN, mapa.pinturaN, false);
+        } else {
+            rend.atualizarTextura(texPintura, mapa.pintura.data(), mapa.pinturaN, mapa.pinturaN);
+        }
+        terreno.pinturaSuja = false;
+    }
+
+    GLuint texturaDe(const std::string& id) {
+        if (id.empty()) return 0;
+        if (id.rfind("img:", 0) == 0) {
+            auto it = texImagens.find(id);
+            if (it != texImagens.end()) return it->second;
+            std::string nome = id.substr(4);
+            for (auto& im : mapa.imagens)
+                if (im.nome == nome && im.w > 0) {
+                    GLuint t = rend.criarTextura(im.rgba.data(), im.w, im.h);
+                    texImagens[id] = t;
+                    return t;
+                }
+            return 0;
+        }
+        return rend.texturaDoMaterial(id);
+    }
+
+    const GpuMesh& malhaDoObjeto(const MapObject& o, Vec3& mn, Vec3& mx) {
+        if (o.tipo == "asset" && o.asset >= 0 && o.asset < (int)mapa.assets.size()) {
+            auto it = malhasAssets.find(o.asset);
+            if (it == malhasAssets.end()) {
+                const auto& a = mapa.assets[o.asset];
+                MeshData m;
+                size_t nv = a.pos.size() / 3;
+                for (size_t i = 0; i < nv; i++) {
+                    float u = i * 2 < a.uv.size() ? a.uv[i*2] : 0;
+                    float v = i * 2 + 1 < a.uv.size() ? a.uv[i*2+1] : 0;
+                    m.vertices.push_back({a.pos[i*3], a.pos[i*3+1], a.pos[i*3+2],
+                                          a.norm[i*3], a.norm[i*3+1], a.norm[i*3+2],
+                                          u, v, 0.85f, 0.85f, 0.88f});
+                }
+                m.indices = a.idx;
+                malhasAssets[o.asset].enviar(m);
+                it = malhasAssets.find(o.asset);
+            }
+            mn = mapa.assets[o.asset].mn; mx = mapa.assets[o.asset].mx;
+            return it->second;
+        }
+        auto it = malhasObjetos.find(o.tipo);
+        if (it == malhasObjetos.end()) {
+            MeshData m = construirObjeto(o.tipo);
+            limitesObjetos[o.tipo + ":mn"] = m.mn;
+            limitesObjetos[o.tipo + ":mx"] = m.mx;
+            malhasObjetos[o.tipo].enviar(m);
+            it = malhasObjetos.find(o.tipo);
+        }
+        mn = limitesObjetos[o.tipo + ":mn"];
+        mx = limitesObjetos[o.tipo + ":mx"];
+        return it->second;
+    }
+
+    float baseObjeto(const MapObject& o) {
+        return (o.apoiar ? terreno.alturaEm(o.pos.x, o.pos.z) : 0.0f) + o.pos.y;
+    }
+
+    void atualizarAmbiente() {
+        auto& amb = rend.amb;
+        amb.hora = mapa.ambiente.hora;
+        amb.brilho = mapa.ambiente.brilho;
+        float ang = (mapa.ambiente.hora - 6.0f) / 12.0f * 3.14159265f; // nascer 6h, por 18h
+        amb.dirSol = Vec3{std::cos(ang) * 0.75f, std::sin(ang), 0.35f}.normalized();
+        float dia = clampf((amb.dirSol.y + 0.12f) / 0.37f, 0, 1);
+        float porSol = clampf(1.0f - std::fabs(amb.dirSol.y) * 2.6f, 0, 1) * dia;
+        amb.corSol = mixColor({0.25f,0.3f,0.5f,1}, {1.0f,0.96f,0.88f,1}, dia);
+        amb.corSol = mixColor(amb.corSol, {1.0f,0.62f,0.38f,1}, porSol * 0.8f);
+        amb.corAmbiente = mixColor({0.10f,0.12f,0.20f,1}, {0.42f,0.46f,0.52f,1}, dia);
+        amb.corNevoa = mixColor({0.05f,0.07f,0.14f,1}, {0.72f,0.82f,0.92f,1}, dia);
+        amb.corNevoa = mixColor(amb.corNevoa, {0.95f,0.62f,0.45f,1}, porSol * 0.55f);
+        if (mapa.ambiente.clima == "vulcao") {
+            amb.corNevoa = mixColor(amb.corNevoa, {0.35f,0.18f,0.14f,1}, 0.65f);
+            amb.corAmbiente = mixColor(amb.corAmbiente, {0.4f,0.22f,0.18f,1}, 0.5f);
+        }
+        if (mapa.ambiente.clima == "chuva" || mapa.ambiente.clima == "neve") {
+            amb.corNevoa = mixColor(amb.corNevoa, {0.55f,0.6f,0.66f,1}, 0.55f);
+            amb.corSol = mixColor(amb.corSol, {0.6f,0.65f,0.72f,1}, 0.6f);
+        }
+        float nevoa = clampf(mapa.ambiente.nevoa, 0, 1);
+        amb.nevoaFim = lerpf(420.0f, 130.0f, nevoa);
+        amb.nevoaInicio = amb.nevoaFim * 0.35f;
+    }
+
+    Vec3 posCamera() {
+        if (modoPlay) {
+            float yaw = deg2rad(jogadorYaw), pitch = deg2rad(camPitch);
+            Vec3 atras{std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
+            return jogadorPos + Vec3{0, 3.4f, 0} + atras * 13.0f;
+        }
+        float yaw = deg2rad(camYaw), pitch = deg2rad(camPitch);
+        return camAlvo + Vec3{std::sin(yaw) * std::cos(pitch), std::sin(pitch),
+                              std::cos(yaw) * std::cos(pitch)} * camDist;
+    }
+    Vec3 alvoCamera() { return modoPlay ? jogadorPos + Vec3{0, 3.0f, 0} : camAlvo; }
+
+    Ray raioDaTela(float px, float py) {
+        Vec3 olho = posCamera();
+        Vec3 frente = (alvoCamera() - olho).normalized();
+        Vec3 direita = cross(frente, {0,1,0}).normalized();
+        Vec3 cima = cross(direita, frente);
+        float aspecto = (float)rend.largura / std::max(1, rend.altura);
+        float tanF = std::tan(deg2rad(55) * 0.5f);
+        float nx = (px / rend.largura * 2 - 1) * aspecto * tanF;
+        float ny = (1 - py / rend.altura * 2) * tanF;
+        return {olho, (frente + direita * nx + cima * ny).normalized()};
+    }
+
+    void desenharCena() {
+        Vec3 olho = posCamera();
+        Vec3 frente = (alvoCamera() - olho).normalized();
+        rend.frenteCam = frente;
+        rend.direitaCam = cross(frente, {0,1,0}).normalized();
+        rend.cimaCam = cross(rend.direitaCam, frente);
+        float aspecto = (float)rend.largura / std::max(1, rend.altura);
+        Mat4 vp = Mat4::multiply(Mat4::perspective(55, aspecto, 0.3f, 900.0f),
+                                 Mat4::lookAt(olho, alvoCamera(), {0,1,0}));
+        rend.comecarFrame(vp, olho);
+        // terreno
+        if (!mapa.chaoTextura.empty()) {
+            rend.desenharMalha(malhaTerreno, Mat4::identity(),
+                               texturaDe(mapa.chaoTextura), {1,1,1,1}, mapa.chaoTexturaRep);
+        } else {
+            rend.desenharMalha(malhaTerreno, Mat4::identity(), texPintura, {1,1,1,1}, 1.0f);
+        }
+        // grade do editor
+        if (!modoPlay && ferramenta == Ferramenta::Mover) desenharGrade();
+        // objetos
+        for (auto& o : mapa.objetos) {
+            Vec3 mn, mx;
+            const GpuMesh& m = malhaDoObjeto(o, mn, mx);
+            Vec3 pos{o.pos.x, baseObjeto(o), o.pos.z};
+            Mat4 modelo = Mat4::compose(pos, o.rot, o.escala);
+            GLuint tex = texturaDe(o.textura);
+            Color cor = o.usarCor ? o.cor : Color{1,1,1,1};
+            float emissivo = (o.tipo == "luz" || o.textura == "neon" || o.textura == "lava") ? 0.55f : 0.0f;
+            rend.desenharMalha(m, modelo, tex, cor, o.texturaRep, emissivo);
+            if (o.id == selId && !modoPlay) desenharCaixaSelecao(o, mn, mx);
+        }
+        rend.desenharAgua(mapa.terrenoTamanho, mapa.ambiente.nivelAgua);
+        // pincel
+        if (!modoPlay && (ferramenta == Ferramenta::Pintar || ferramenta == Ferramenta::Esculpir)
+            && pincelVisivel) {
+            std::vector<Vec3> circulo;
+            for (int i = 0; i < 40; i++) {
+                float a0 = i * 6.2831853f / 40, a1 = (i + 1) * 6.2831853f / 40;
+                float x0 = pontoPincel.x + std::cos(a0) * pincelRaio;
+                float z0 = pontoPincel.z + std::sin(a0) * pincelRaio;
+                float x1 = pontoPincel.x + std::cos(a1) * pincelRaio;
+                float z1 = pontoPincel.z + std::sin(a1) * pincelRaio;
+                circulo.push_back({x0, terreno.alturaEm(x0, z0) + 0.25f, z0});
+                circulo.push_back({x1, terreno.alturaEm(x1, z1) + 0.25f, z1});
+            }
+            rend.desenharLinhas(circulo, {1,1,1,0.85f});
+            std::vector<Vec3> interno;
+            for (int i = 0; i < 40; i++) {
+                float a0 = i * 6.2831853f / 40, a1 = (i + 1) * 6.2831853f / 40;
+                float r2 = pincelRaio * 0.55f;
+                float x0 = pontoPincel.x + std::cos(a0) * r2;
+                float z0 = pontoPincel.z + std::sin(a0) * r2;
+                float x1 = pontoPincel.x + std::cos(a1) * r2;
+                float z1 = pontoPincel.z + std::sin(a1) * r2;
+                interno.push_back({x0, terreno.alturaEm(x0, z0) + 0.25f, z0});
+                interno.push_back({x1, terreno.alturaEm(x1, z1) + 0.25f, z1});
+            }
+            rend.desenharLinhas(interno, {1,1,1,0.45f});
+        }
+        // personagem do Play
+        if (modoPlay) {
+            if (!personagemPronto) { malhaPersonagem.enviar(construirPersonagem()); personagemPronto = true; }
+            Mat4 modelo = Mat4::compose(jogadorPos, {0, jogadorYaw + 180, 0}, {1,1,1});
+            rend.desenharMalha(malhaPersonagem, modelo, 0, {1,1,1,1});
+        }
+        // partículas de clima
+        if (!particulas.empty()) {
+            bool neve = mapa.ambiente.clima == "neve";
+            rend.desenharParticulas(particulas,
+                neve ? Color{1,1,1,0.9f} : Color{0.65f,0.78f,0.95f,0.55f},
+                neve ? 5.0f : 3.0f);
+        }
+    }
+    bool pincelVisivel = false;
+    Vec3 pontoPincel{0,0,0};
+
+    void desenharGrade() {
+        // grade do terreno acompanhando a altura
+        std::vector<Vec3> linhas;
+        float T = mapa.terrenoTamanho / 2;
+        for (float v = -T; v <= T; v += 8) {
+            for (float u = -T; u < T; u += 8) {
+                linhas.push_back({v, terreno.alturaEm(v, u) + 0.15f, u});
+                linhas.push_back({v, terreno.alturaEm(v, u + 8) + 0.15f, u + 8});
+                linhas.push_back({u, terreno.alturaEm(u, v) + 0.15f, v});
+                linhas.push_back({u + 8, terreno.alturaEm(u + 8, v) + 0.15f, v});
+            }
+        }
+        rend.desenharLinhas(linhas, {1,1,1,0.13f});
+        // grade infinita suave alem do terreno (chao do editor, y=-0.05)
+        std::vector<Vec3> fora;
+        float E = T * 3.2f;
+        for (float v = -E; v <= E; v += 16) {
+            if (std::fabs(v) <= T) {
+                fora.push_back({v, -0.05f, -E}); fora.push_back({v, -0.05f, -T});
+                fora.push_back({v, -0.05f, T});  fora.push_back({v, -0.05f, E});
+                fora.push_back({-E, -0.05f, v}); fora.push_back({-T, -0.05f, v});
+                fora.push_back({T, -0.05f, v});  fora.push_back({E, -0.05f, v});
+            } else {
+                fora.push_back({v, -0.05f, -E}); fora.push_back({v, -0.05f, E});
+                fora.push_back({-E, -0.05f, v}); fora.push_back({E, -0.05f, v});
+            }
+        }
+        rend.desenharLinhas(fora, {1,1,1,0.07f});
+        // eixos centrais X (vermelho) e Z (azul), padrao das engines
+        float y0 = terreno.alturaEm(0, 0) + 0.2f;
+        rend.desenharLinhas({{-T, y0, 0}, {T, y0, 0}}, tema::eixoX());
+        rend.desenharLinhas({{0, y0, -T}, {0, y0, T}}, tema::eixoZ());
+    }
+
+    void desenharCaixaSelecao(const MapObject& o, Vec3 mn, Vec3 mx) {
+        Vec3 pos{o.pos.x, baseObjeto(o), o.pos.z};
+        Mat4 modelo = Mat4::compose(pos, o.rot, o.escala);
+        Vec3 cantos[8];
+        int k = 0;
+        for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) for (int l = 0; l < 2; l++)
+            cantos[k++] = modelo.transformPoint({i ? mx.x : mn.x, j ? mx.y : mn.y, l ? mx.z : mn.z});
+        // índice: i*4 + j*2 + l
+        const int arestas[12][2] = {{0,4},{1,5},{2,6},{3,7},{0,2},{1,3},{4,6},{5,7},{0,1},{2,3},{4,5},{6,7}};
+        std::vector<Vec3> linhas;
+        for (auto& a : arestas) { linhas.push_back(cantos[a[0]]); linhas.push_back(cantos[a[1]]); }
+        rend.desenharLinhas(linhas, tema::selecao3d());
+        // gizmo de mover: setas X/Y/Z nas cores de eixo, tamanho proporcional
+        // a distancia da camera (aprox. constante na tela)
+        float g = camDist * 0.16f;
+        Vec3 c = pos + Vec3{0, (mx.y - mn.y) * o.escala.y * 0.5f, 0};
+        rend.desenharLinhas({c, c + Vec3{g, 0, 0}}, tema::eixoX());
+        rend.desenharLinhas({c, c + Vec3{0, g, 0}}, tema::eixoY());
+        rend.desenharLinhas({c, c + Vec3{0, 0, g}}, tema::eixoZ());
+        float p = g * 0.16f;
+        rend.desenharLinhas({c + Vec3{g,0,0}, c + Vec3{g-p, p*0.6f, 0},
+                             c + Vec3{g,0,0}, c + Vec3{g-p, -p*0.6f, 0}}, tema::eixoX());
+        rend.desenharLinhas({c + Vec3{0,g,0}, c + Vec3{p*0.6f, g-p, 0},
+                             c + Vec3{0,g,0}, c + Vec3{-p*0.6f, g-p, 0}}, tema::eixoY());
+        rend.desenharLinhas({c + Vec3{0,0,g}, c + Vec3{0, p*0.6f, g-p},
+                             c + Vec3{0,0,g}, c + Vec3{0, -p*0.6f, g-p}}, tema::eixoZ());
+    }
+
+    void atualizarParticulas(float dt) {
+        bool ativo = mapa.ambiente.clima == "chuva" || mapa.ambiente.clima == "neve";
+        if (!ativo) { particulas.clear(); return; }
+        Vec3 centro = alvoCamera();
+        if (particulas.empty()) {
+            particulas.resize(700);
+            for (auto& p : particulas)
+                p = {centro.x + (ruido2d((int)(&p - &particulas[0]), 1) - 0.5f) * 90,
+                     centro.y + ruido2d((int)(&p - &particulas[0]), 2) * 40,
+                     centro.z + (ruido2d((int)(&p - &particulas[0]), 3) - 0.5f) * 90};
+        }
+        float queda = mapa.ambiente.clima == "neve" ? 4.5f : 34.0f;
+        for (size_t i = 0; i < particulas.size(); i++) {
+            auto& p = particulas[i];
+            p.y -= queda * dt;
+            if (mapa.ambiente.clima == "neve") p.x += std::sin(rend.tempo * 1.6f + i) * dt * 1.6f;
+            if (p.y < terreno.alturaEm(p.x, p.z)) {
+                p.x = centro.x + (ruido2d((int)i, (int)(rend.tempo * 10)) - 0.5f) * 90;
+                p.z = centro.z + (ruido2d((int)i, 77 + (int)(rend.tempo * 10)) - 0.5f) * 90;
+                p.y = centro.y + 34;
+            }
+        }
+    }
+
+    void atualizarPlay(float dt) {
+        float yaw = deg2rad(jogadorYaw);
+        Vec3 frente{-std::sin(yaw), 0, -std::cos(yaw)};
+        Vec3 direita{std::cos(yaw), 0, -std::sin(yaw)};
+        Vec3 mov = frente * (-joystick.y) + direita * joystick.x;
+        float vel = 13.0f;
+        jogadorPos += mov * (vel * dt);
+        float T = mapa.terrenoTamanho / 2 - 1;
+        jogadorPos.x = clampf(jogadorPos.x, -T, T);
+        jogadorPos.z = clampf(jogadorPos.z, -T, T);
+        float chao = std::max(terreno.alturaEm(jogadorPos.x, jogadorPos.z),
+                              mapa.ambiente.nivelAgua - 1.2f);
+        jogadorVel.y -= 30.0f * dt;
+        jogadorPos.y += jogadorVel.y * dt;
+        if (jogadorPos.y <= chao) {
+            jogadorPos.y = chao;
+            jogadorVel.y = 0;
+            if (puloPedido) { jogadorVel.y = 12.5f; puloPedido = false; }
+        }
+    }
+
+    // ---------------- ações do editor ----------------
+    void empurrarDesfazer() {
+        refazerPilha.clear();
+        desfazerPilha.push_back({mapa.alturas, mapa.pintura});
+        if (desfazerPilha.size() > 24) desfazerPilha.erase(desfazerPilha.begin());
+    }
+    void desfazer() {
+        if (desfazerPilha.empty()) { avisar("Nada para desfazer"); return; }
+        refazerPilha.push_back({mapa.alturas, mapa.pintura});
+        auto s = std::move(desfazerPilha.back());
+        desfazerPilha.pop_back();
+        mapa.alturas = std::move(s.alturas);
+        mapa.pintura = std::move(s.pintura);
+        terreno.alturasSujas = terreno.pinturaSuja = true;
+        avisar("Desfeito");
+    }
+
+    void refazer() {
+        if (refazerPilha.empty()) { avisar("Nada para refazer"); return; }
+        desfazerPilha.push_back({mapa.alturas, mapa.pintura});
+        auto s = std::move(refazerPilha.back());
+        refazerPilha.pop_back();
+        mapa.alturas = std::move(s.alturas);
+        mapa.pintura = std::move(s.pintura);
+        terreno.alturasSujas = terreno.pinturaSuja = true;
+        avisar("Refeito");
+    }
+
+    void adicionarObjeto(const std::string& tipo, const std::string& nome, int asset = -1) {
+        MapObject o;
+        o.id = mapa.proximoId++;
+        o.tipo = tipo; o.nome = nome; o.asset = asset;
+        // nasce na frente da câmera, no centro da vista
+        Vec3 p;
+        Ray r = raioDaTela(rend.largura / 2.0f, rend.altura / 2.0f);
+        if (terreno.raycast(r, p)) { o.pos = {p.x, 0, p.z}; }
+        else o.pos = {camAlvo.x, 0, camAlvo.z};
+        mapa.objetos.push_back(o);
+        selId = o.id;
+        ferramenta = Ferramenta::Mover;
+    }
+
+    bool salvarArquivo(const std::string& caminho, const std::string& conteudo) {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(caminho).parent_path(), ec);
+        std::ofstream f(caminho, std::ios::binary);
+        if (!f) return false;
+        f << conteudo;
+        return true;
+    }
+    bool carregarArquivo(const std::string& caminho, bool avisarErro) {
+        std::ifstream f(caminho, std::ios::binary);
+        if (!f) { if (avisarErro) avisar("Arquivo nao encontrado"); return false; }
+        std::string conteudo((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        MapData novo;
+        if (!mapaDeJson(conteudo, novo)) { if (avisarErro) avisar("Mapa invalido"); return false; }
+        mapa = std::move(novo);
+        terreno.mapa = &mapa;
+        terreno.alturasSujas = terreno.pinturaSuja = true;
+        selId = -1;
+        limparCaches();
+        return true;
+    }
+    void salvarAutosave() {
+        salvarArquivo(pastaArquivos + "/autosave.json", mapaParaJson(mapa));
+    }
+    void salvarMapa() {
+        std::string caminho = pastaArquivos + "/mapas/" + mapa.nome + ".json";
+        if (salvarArquivo(caminho, mapaParaJson(mapa))) avisar("Mapa salvo: " + mapa.nome);
+        salvarAutosave();
+    }
+    void exportar(const std::string& tipo) {
+        std::string caminho, conteudo;
+        if (tipo == "json") {
+            caminho = pastaArquivos + "/export/" + mapa.nome + ".mapforge.json";
+            conteudo = mapaParaJson(mapa);
+        } else if (tipo == "lua") {
+            caminho = pastaArquivos + "/export/" + mapa.nome + ".lua";
+            conteudo = exportarLua(mapa);
+        } else if (tipo == "png") {
+            int w = rend.largura, h = rend.altura;
+            std::vector<uint8_t> px((size_t)w * h * 4);
+            glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            // inverte vertical
+            std::vector<uint8_t> inv(px.size());
+            for (int j = 0; j < h; j++)
+                memcpy(&inv[(size_t)j * w * 4], &px[(size_t)(h - 1 - j) * w * 4], (size_t)w * 4);
+            auto png = codificarPng(inv.data(), w, h);
+            caminho = pastaArquivos + "/export/" + mapa.nome + ".png";
+            std::error_code ec;
+            std::filesystem::create_directories(std::filesystem::path(caminho).parent_path(), ec);
+            std::ofstream f(caminho, std::ios::binary);
+            f.write((const char*)png.data(), png.size());
+            if (plat.salvarDownloads) plat.salvarDownloads(caminho);
+            avisar("Foto do mapa exportada (Downloads)");
+            return;
+        }
+        if (salvarArquivo(caminho, conteudo)) {
+            if (plat.salvarDownloads) plat.salvarDownloads(caminho);
+            avisar("Exportado para Downloads: " + mapa.nome);
+        } else avisar("Erro ao exportar");
+    }
+
+    // ---------------- interface ----------------
+    // Widgets imediatos: desenham e registram área de toque.
+    bool botao(float x, float y, float w, float h, const std::string& rotulo,
+               bool ativo = false, const std::string& icone = "") {
+        Color fundo = ativo ? tema::fundoSelecionado() : tema::fundoBotao();
+        rend.uiRetangulo(x, y, w, h, fundo);
+        rend.uiBorda(x, y, w, h, tema::borda(), 1.0f);
+        Color corTexto = tema::texto();
+        if (ativo) rend.uiRetangulo(x, y, 3, h, tema::acento());
+        float tx = x + 10;
+        if (!icone.empty() && icones.count(icone)) {
+            float s = h - 14;
+            iconesUi.push_back({icones[icone], x + 8, y + 7, s, s, corTexto});
+            tx = x + 14 + s;
+        }
+        float fonte = tema::tamanhoFonte();
+        rend.uiTexto(tx, y + (h - fonte) / 2, rotulo, fonte, corTexto);
+        hits.push_back({x, y, w, h, nullptr, nullptr});
+        return false; // ação registrada via botaoAcao
+    }
+    void botaoAcao(float x, float y, float w, float h, const std::string& rotulo,
+                   std::function<void()> acao, bool ativo = false, const std::string& icone = "") {
+        botao(x, y, w, h, rotulo, ativo, icone);
+        hits.back().acao = std::move(acao);
+    }
+    void rotulo(float x, float y, const std::string& texto, Color cor = tema::textoFraco(),
+                float fonte = 0) {
+        rend.uiTexto(x, y, texto, fonte > 0 ? fonte : tema::tamanhoFontePequena(), cor);
+    }
+    // Slider horizontal: valor 0..1 via callback
+    void slider(float x, float y, float w, float valor01, std::function<void(float)> aoMudar) {
+        float h = 26;
+        rend.uiRetangulo(x, y + h/2 - 3, w, 6, tema::fundoCampo());
+        rend.uiRetangulo(x, y + h/2 - 3, w * clampf(valor01, 0, 1), 6, tema::acento());
+        float cx = x + w * clampf(valor01, 0, 1);
+        rend.uiCirculo(cx, y + h/2, 11, tema::texto());
+        rend.uiCirculo(cx, y + h/2, 9, tema::fundoBotaoHover());
+        hits.push_back({x - 8, y, w + 16, h, nullptr,
+            [this, x, w, aoMudar](float px) { aoMudar(clampf((px - x) / w, 0, 1)); }});
+    }
+    // Campo numérico com - / + (passo) e valor
+    void campoNumero(float x, float y, float w, const std::string& nome, float valor,
+                     float passo, std::function<void(float)> aoMudar, const char* fmt = "%.1f") {
+        rotulo(x, y + 4, nome);
+        float bw = 34, campoW = w - 92;
+        botaoAcao(x + w - campoW - bw - 4, y, bw, 30, "-", [aoMudar, valor, passo]{ aoMudar(valor - passo); });
+        rend.uiRetangulo(x + w - campoW, y, campoW, 30, tema::fundoCampo());
+        rend.uiBorda(x + w - campoW, y, campoW, 30, tema::borda(), 1.0f);
+        char buf[32]; snprintf(buf, sizeof buf, fmt, valor);
+        rend.uiTexto(x + w - campoW + 8, y + 7, buf, tema::tamanhoFonte(), tema::texto());
+        botaoAcao(x + w - bw, y, bw, 30, "+", [aoMudar, valor, passo]{ aoMudar(valor + passo); });
+        // o campo do meio também aceita arrasto fino
+        hits.push_back({x + w - campoW, y, campoW - bw - 2, 30, nullptr,
+            [aoMudar, valor](float){ aoMudar(valor); }});
+    }
+
+    void desenharInterface(float /*dt*/) {
+        hits.clear();
+        iconesUi.clear();
+        float W = (float)rend.largura, H = (float)rend.altura;
+        if (modoPlay) { desenharUiPlay(W, H); return; }
+        desenharBarraTopo(W);
+        desenharColunaModos(H);
+        desenharPainelEsquerdo(H);
+        desenharBarraStatus(W, H);
+        desenharCompasso(W);
+        if (painelDireito) desenharPainelDireito(W, H);
+        if (menuExportar) desenharMenuExportar(W, H);
+        if (menuMapas) desenharMenuMapas(W, H);
+        if (avisoTempo > 0 && !aviso.empty()) {
+            float w = rend.larguraTexto(aviso, tema::tamanhoFonte()) + 28;
+            float x = (W - w) / 2, y = H - 64;
+            rend.uiRetangulo(x, y, w, 40, tema::fundoPainel2());
+            rend.uiBorda(x, y, w, 40, tema::borda(), 1.0f);
+            rend.uiTexto(x + 14, y + 12, aviso, tema::tamanhoFonte(), tema::texto());
+        }
+    }
+
+    void desenharBarraTopo(float W) {
+        float h = tema::alturaBarraTopo();
+        rend.uiRetangulo(0, 0, W, h, tema::fundoPainel());
+        rend.uiRetangulo(0, h - 1, W, 1, tema::borda());
+        // menu do projeto + nome do mapa
+        botaoAcao(8, 4, 48, h - 8, "", [this]{ menuMapas = !menuMapas; menuExportar = false; },
+                  menuMapas, "menu-2");
+        rend.uiTexto(64, 10, "MAPFORGE", 17, tema::texto());
+        rend.uiTexto(64, 30, mapa.nome, tema::tamanhoFontePequena(), tema::textoFraco());
+        float x = 210;
+        botaoAcao(x, 4, 48, h - 8, "", [this]{ desfazer(); }, false, "arrow-back-up");
+        x += 54;
+        botaoAcao(x, 4, 48, h - 8, "", [this]{ refazer(); }, false, "arrow-forward-up");
+        x += 54;
+        botaoAcao(x, 4, 48, h - 8, "", [this]{ salvarMapa(); }, false, "device-floppy");
+        // direita: Play (primario), Exportar, Explorer
+        float bw = 118;
+        float rx = W - bw - 10;
+        botaoAcao(rx, 4, bw, h - 8, "Exportar", [this]{ menuExportar = !menuExportar; menuMapas = false; },
+                  menuExportar, "file-export");
+        rx -= bw + 8;
+        // Play primario
+        rend.uiRetangulo(rx, 4, bw, h - 8, tema::primario());
+        if (icones.count("player-play-filled"))
+            iconesUi.push_back({icones["player-play-filled"], rx + 12, 12, 28, 28, tema::acentoTexto()});
+        rend.uiTexto(rx + 48, 18, "Play", tema::tamanhoFonte(), tema::acentoTexto());
+        hits.push_back({rx, 4, bw, h - 8, [this]{ entrarPlay(); }, nullptr});
+        rx -= 56;
+        botaoAcao(rx, 4, 48, h - 8, "", [this]{ painelDireito = !painelDireito; },
+                  painelDireito, "list-tree");
+    }
+
+    // Coluna de modos a esquerda (spec 5.2): Objetos/Terreno/Pintura/Ambiente
+    void desenharColunaModos(float H) {
+        float w = 64, y0 = tema::alturaBarraTopo();
+        rend.uiRetangulo(0, y0, w, H - y0, tema::fundoPainel());
+        rend.uiRetangulo(w - 1, y0, 1, H - y0, tema::borda());
+        struct Modo { Ferramenta f; const char* nome; const char* icone; };
+        const Modo modos[] = {
+            {Ferramenta::Objetos, "Objetos", "cube"},
+            {Ferramenta::Esculpir, "Terreno", "mountain"},
+            {Ferramenta::Pintar, "Pintura", "brush"},
+            {Ferramenta::Ambiente, "Ambiente", "sun"},
+            {Ferramenta::Mover, "Mover", "arrows-move"},
+        };
+        float y = y0 + 8;
+        for (auto& m : modos) {
+            bool ativo = ferramenta == m.f;
+            if (ativo) {
+                rend.uiRetangulo(0, y, w, 62, tema::fundoSelecionado());
+                rend.uiRetangulo(0, y, 3, 62, tema::acento());
+            }
+            if (icones.count(m.icone))
+                iconesUi.push_back({icones[m.icone], (w - 28) / 2, y + 7, 28, 28,
+                                    ativo ? tema::texto() : tema::textoFraco()});
+            float tw = rend.larguraTexto(m.nome, 11.5f);
+            rend.uiTexto((w - tw) / 2, y + 41, m.nome, 11.5f,
+                         ativo ? tema::texto() : tema::textoFraco());
+            Ferramenta f = m.f;
+            hits.push_back({0, y, w, 62, [this, f]{ ferramenta = f; }, nullptr});
+            y += 68;
+        }
+    }
+
+    void entrarPlay() {
+        // nasce no spawn se existir
+        for (auto& o : mapa.objetos)
+            if (o.tipo == "spawn") { jogadorPos = {o.pos.x, baseObjeto(o) + 1.0f, o.pos.z}; jogadorYaw = o.rot.y; break; }
+        jogadorVel = {0,0,0};
+        modoPlay = true;
+        avisar("Play: joystick para andar, arraste para olhar");
+    }
+
+    void painelBase(float x, float y, float w, float h, const std::string& titulo) {
+        rend.uiRetangulo(x, y, w, h, tema::fundoPainel());
+        rend.uiBorda(x, y, w, h, tema::borda(), 1.0f);
+        rend.uiRetangulo(x, y, w, 34, tema::fundoPainel2());
+        rend.uiTexto(x + 12, y + 9, titulo, tema::tamanhoFonteTitulo(), tema::texto());
+        // bloqueia toque atravessando o painel
+        hits.push_back({x, y, w, h, []{}, nullptr});
+    }
+
+    void desenharPainelEsquerdo(float H) {
+        float w = tema::larguraPainel();
+        float y0 = tema::alturaBarraTopo();
+        float h = H - y0;
+        std::string titulo;
+        switch (ferramenta) {
+            case Ferramenta::Mover: titulo = "Mover / Selecionar"; break;
+            case Ferramenta::Pintar: titulo = "Pintar Materiais"; break;
+            case Ferramenta::Esculpir: titulo = "Editor de Terreno"; break;
+            case Ferramenta::Objetos: titulo = "Objetos e Assets"; break;
+            case Ferramenta::Ambiente: titulo = "Ambiente e Ceu"; break;
+        }
+        painelBase(64, y0, w, h, titulo);
+        float x = 76, y = y0 + 46, cw = w - 24;
+        if (ferramenta == Ferramenta::Mover) {
+            rotulo(x, y, "Arraste um objeto para mover."); y += 22;
+            rotulo(x, y, "Arraste o fundo para girar a camera."); y += 22;
+            rotulo(x, y, "Pinca para zoom."); y += 34;
+            if (auto* o = selecionado()) {
+                rend.uiTexto(x, y, o->nome, tema::tamanhoFonteTitulo(), tema::texto()); y += 30;
+                botaoAcao(x, y, cw/2 - 4, 38, "Girar -15", [this]{ if (auto* s = selecionado()) s->rot.y -= 15; }, false, "rotate-3d");
+                botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 38, "Girar +15", [this]{ if (auto* s = selecionado()) s->rot.y += 15; }, false, "rotate-3d");
+                y += 46;
+                rotulo(x, y, "ESCALA RAPIDA"); y += 20;
+                const float escalas[] = {0.5f, 1.0f, 2.0f, 4.0f};
+                for (int i = 0; i < 4; i++) {
+                    char buf[16]; snprintf(buf, sizeof buf, "%.1fx", escalas[i]);
+                    float bw = (cw - 18) / 4;
+                    botaoAcao(x + i * (bw + 6), y, bw, 36, buf,
+                              [this, e = escalas[i]]{ if (auto* s = selecionado()) s->escala = {e, e, e}; });
+                }
+                y += 48;
+                botaoAcao(x, y, cw/2 - 4, 38, "Duplicar", [this]{ duplicarSelecionado(); }, false, "copy");
+                botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 38, "Apagar", [this]{ apagarSelecionado(); }, false, "trash");
+                y += 52;
+            } else {
+                rotulo(x, y, "Nenhum objeto selecionado."); y += 24;
+                rotulo(x, y, "Toque num objeto do mapa ou da"); y += 20;
+                rotulo(x, y, "lista Explorer a direita."); y += 34;
+            }
+            botaoAcao(x, y, cw, 38, "Desfazer terreno/pintura", [this]{ desfazer(); }, false, "arrow-back-up");
+        } else if (ferramenta == Ferramenta::Pintar) {
+            rotulo(x, y, "Selecione o material e pinte"); y += 20;
+            rotulo(x, y, "arrastando sobre o mapa."); y += 28;
+            y = gradeMateriais(x, y, cw, h - (y - y0) - 150, rolagemMateriais,
+                [this](int idx){ materialSel = idx; }, materialSel);
+            y += 8;
+            rotulo(x, y, "TAMANHO DO PINCEL"); y += 18;
+            slider(x, y, cw, (pincelRaio - 2) / 26.0f, [this](float v){ pincelRaio = 2 + v * 26; });
+            y += 36;
+            rotulo(x, y, "FORCA"); y += 18;
+            slider(x, y, cw, pincelForca, [this](float v){ pincelForca = 0.08f + v * 0.92f; });
+            y += 40;
+            botaoAcao(x, y, cw/2 - 4, 38, "Preencher tudo", [this]{
+                empurrarDesfazer();
+                terreno.preencherMaterial(materialSel);
+                mapa.chaoTextura.clear();
+            }, false, "paint");
+            botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 38, "Desfazer", [this]{ desfazer(); }, false, "arrow-back-up");
+        } else if (ferramenta == Ferramenta::Esculpir) {
+            const char* modos[] = {"Levantar", "Abaixar", "Suavizar", "Achatar"};
+            const char* iconesModo[] = {"arrow-up", "arrow-down", "waves", "minus"};
+            for (int i = 0; i < 4; i++) {
+                botaoAcao(x + (i % 2) * (cw/2 + 4), y + (i / 2) * 46, cw/2 - 4, 38, modos[i],
+                          [this, i]{ modoEsculpir = i; }, modoEsculpir == i, iconesModo[i]);
+            }
+            y += 100;
+            rotulo(x, y, "Arraste sobre o terreno para esculpir."); y += 30;
+            rotulo(x, y, "TAMANHO DO PINCEL"); y += 18;
+            slider(x, y, cw, (pincelRaio - 2) / 26.0f, [this](float v){ pincelRaio = 2 + v * 26; });
+            y += 36;
+            rotulo(x, y, "FORCA"); y += 18;
+            slider(x, y, cw, pincelForca, [this](float v){ pincelForca = 0.08f + v * 0.92f; });
+            y += 44;
+            campoNumero(x, y, cw, "Nivel da agua", mapa.ambiente.nivelAgua, 0.4f,
+                        [this](float v){ mapa.ambiente.nivelAgua = clampf(v, -6, 20); });
+            y += 44;
+            botaoAcao(x, y, cw/2 - 4, 38, "Desfazer", [this]{ desfazer(); }, false, "arrow-back-up");
+            botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 38, "Zerar terreno", [this]{
+                empurrarDesfazer();
+                std::fill(mapa.alturas.begin(), mapa.alturas.end(), 0.0f);
+                terreno.alturasSujas = true;
+            }, false, "eraser");
+        } else if (ferramenta == Ferramenta::Objetos) {
+            botaoAcao(x, y, cw, 40, "Importar asset 3D", [this]{
+                if (plat.abrirSeletor) plat.abrirSeletor("asset");
+            }, false, "file-import");
+            y += 46;
+            rotulo(x, y, "OBJ, STL e GLB do aparelho."); y += 28;
+            // biblioteca em grade rolável
+            float alturaGrade = h - (y - y0) - 120;
+            y = gradeObjetos(x, y, cw, alturaGrade);
+            y += 8;
+            botaoAcao(x, y, cw, 38, "Importar textura (imagem)", [this]{
+                if (plat.abrirSeletor) plat.abrirSeletor("textura");
+            }, false, "photo");
+        } else if (ferramenta == Ferramenta::Ambiente) {
+            rotulo(x, y, "HORA DO DIA"); y += 18;
+            slider(x, y, cw, mapa.ambiente.hora / 24.0f,
+                   [this](float v){ mapa.ambiente.hora = v * 24.0f; });
+            y += 34;
+            char buf[64];
+            int hh = (int)mapa.ambiente.hora, mm = (int)((mapa.ambiente.hora - hh) * 60);
+            snprintf(buf, sizeof buf, "%02d:%02d", hh, mm);
+            rend.uiTexto(x, y, buf, tema::tamanhoFonteTitulo(), tema::texto());
+            y += 34;
+            rotulo(x, y, "CLIMA / PRESETS"); y += 22;
+            struct Preset { const char* id; const char* nome; float hora; };
+            const Preset presets[] = {
+                {"dia", "Dia ensolarado", 10.5f}, {"por_do_sol", "Por do sol", 17.8f},
+                {"noite", "Noite", 22.5f}, {"chuva", "Chuva", 15.0f},
+                {"neve", "Neve", 11.0f}, {"vulcao", "Vulcao", 19.5f},
+            };
+            for (auto& p : presets) {
+                botaoAcao(x, y, cw, 36, p.nome, [this, p]{
+                    mapa.ambiente.clima = p.id; mapa.ambiente.hora = p.hora;
+                }, mapa.ambiente.clima == p.id, "cloud");
+                y += 42;
+            }
+            y += 6;
+            rotulo(x, y, "NEVOA"); y += 18;
+            slider(x, y, cw, mapa.ambiente.nevoa, [this](float v){ mapa.ambiente.nevoa = v; });
+            y += 36;
+            rotulo(x, y, "BRILHO"); y += 18;
+            slider(x, y, cw, (mapa.ambiente.brilho - 0.4f) / 1.4f,
+                   [this](float v){ mapa.ambiente.brilho = 0.4f + v * 1.4f; });
+            y += 40;
+            campoNumero(x, y, cw, "Nivel da agua", mapa.ambiente.nivelAgua, 0.4f,
+                        [this](float v){ mapa.ambiente.nivelAgua = clampf(v, -6, 20); });
+        }
+    }
+
+    // Grade de materiais com miniatura de cor + nome; retorna novo y
+    float gradeMateriais(float x, float y, float w, float alturaDisp, float& rolagem,
+                         std::function<void(int)> aoEscolher, int selecionadoIdx) {
+        const auto& mats = materiais();
+        int colunas = 3;
+        float celW = (w - (colunas - 1) * 6) / colunas;
+        float celH = 62;
+        int linhas = ((int)mats.size() + colunas - 1) / colunas;
+        float conteudoH = linhas * (celH + 6);
+        rolagem = clampf(rolagem, 0, std::max(0.0f, conteudoH - alturaDisp));
+        // área de rolagem por arrasto
+        hits.push_back({x, y, w, alturaDisp, nullptr,
+            [this, &rolagem](float){ /* rolagem tratada no toque vertical */ }});
+        for (int i = 0; i < (int)mats.size(); i++) {
+            float cx = x + (i % colunas) * (celW + 6);
+            float cy = y + (i / colunas) * (celH + 6) - rolagem;
+            if (cy + celH < y || cy > y + alturaDisp) continue;
+            Color c = mats[i].cor;
+            rend.uiRetangulo(cx, cy, celW, 34, c);
+            rend.uiRetangulo(cx, cy + 20, celW, 14, mats[i].cor2);
+            if (i == selecionadoIdx) rend.uiBorda(cx - 2, cy - 2, celW + 4, celH + 4, tema::acento(), 2.5f);
+            else rend.uiBorda(cx, cy, celW, celH, tema::borda(), 1.0f);
+            rend.uiRetangulo(cx, cy + 34, celW, celH - 34, tema::fundoBotao());
+            rend.uiTexto(cx + 5, cy + 40, mats[i].nome, 11.5f, tema::texto());
+            hits.push_back({cx, cy, celW, celH, [aoEscolher, i]{ aoEscolher(i); }, nullptr});
+        }
+        return y + alturaDisp;
+    }
+
+    float gradeObjetos(float x, float y, float w, float alturaDisp) {
+        struct Item { std::string rotulo; std::function<void()> acao; };
+        std::vector<Item> itens;
+        for (auto& def : bibliotecaObjetos()) {
+            std::string id = def.id, nome = def.nome;
+            itens.push_back({nome, [this, id, nome]{ adicionarObjeto(id, nome); }});
+        }
+        for (size_t i = 0; i < mapa.assets.size(); i++) {
+            std::string nome = mapa.assets[i].nome;
+            itens.push_back({"Asset: " + nome, [this, i, nome]{ adicionarObjeto("asset", nome, (int)i); }});
+        }
+        int colunas = 2;
+        float celW = (w - 6) / colunas, celH = 44;
+        int linhas = ((int)itens.size() + colunas - 1) / colunas;
+        float conteudoH = linhas * (celH + 6);
+        rolagemObjetos = clampf(rolagemObjetos, 0, std::max(0.0f, conteudoH - alturaDisp));
+        for (size_t i = 0; i < itens.size(); i++) {
+            float cx = x + (i % colunas) * (celW + 6);
+            float cy = y + (i / colunas) * (celH + 6) - rolagemObjetos;
+            if (cy + celH < y || cy > y + alturaDisp) continue;
+            botaoAcao(cx, cy, celW, celH, itens[i].rotulo, itens[i].acao, false, "cube");
+        }
+        return y + alturaDisp;
+    }
+
+    void desenharPainelDireito(float W, float H) {
+        float w = tema::larguraPainel();
+        float x0 = W - w;
+        float y0 = tema::alturaBarraTopo();
+        painelBase(x0, y0, w, H - y0, "Explorer");
+        float x = x0 + 12, y = y0 + 46, cw = w - 24;
+        // lista de objetos
+        float listaH = std::min(230.0f, (H - y0) * 0.36f);
+        rend.uiRetangulo(x, y, cw, listaH, tema::fundoCampo());
+        rend.uiBorda(x, y, cw, listaH, tema::borda(), 1.0f);
+        float itemH = tema::alturaItemLista();
+        float conteudoH = mapa.objetos.size() * itemH;
+        rolagemExplorer = clampf(rolagemExplorer, 0, std::max(0.0f, conteudoH - listaH));
+        for (size_t i = 0; i < mapa.objetos.size(); i++) {
+            float iy = y + i * itemH - rolagemExplorer;
+            if (iy + itemH < y || iy > y + listaH) continue;
+            auto& o = mapa.objetos[i];
+            if (o.id == selId) {
+                rend.uiRetangulo(x + 1, iy, cw - 2, itemH, tema::fundoSelecionado());
+                rend.uiRetangulo(x + 1, iy, 3, itemH, tema::selecao3d());
+            }
+            rend.uiTexto(x + 10, iy + 10, o.nome,
+                         tema::tamanhoFonte(),
+                         tema::texto());
+            int id = o.id;
+            hits.push_back({x, iy, cw, itemH, [this, id]{ selId = id; }, nullptr});
+        }
+        y += listaH + 14;
+        rotulo(x, y, "PROPRIEDADES"); y += 24;
+        auto* o = selecionado();
+        if (!o) {
+            rotulo(x, y, "Selecione um objeto."); y += 22;
+            rotulo(x, y, "Textura do chao inteiro:"); y += 24;
+            botaoAcao(x, y, cw, 36, mapa.chaoTextura.empty() ? "Chao: pintura" : "Chao: textura",
+                      [this]{ mapa.chaoTextura.clear(); });
+            y += 44;
+            float gy = gradeMateriais(x, y, cw, std::max(80.0f, H - y - 16), rolagemMateriais,
+                [this](int idx){ mapa.chaoTextura = materiais()[idx].id; },
+                mapa.chaoTextura.empty() ? -1 : indiceMaterial(mapa.chaoTextura));
+            (void)gy;
+            return;
+        }
+        // nome (toque abre diálogo de texto da plataforma)
+        rend.uiRetangulo(x, y, cw, 36, tema::fundoCampo());
+        rend.uiBorda(x, y, cw, 36, tema::borda(), 1.0f);
+        rend.uiTexto(x + 10, y + 10, o->nome, tema::tamanhoFonte(), tema::texto());
+        hits.push_back({x, y, cw, 36, [this]{
+            if (plat.pedirTexto && selecionado())
+                plat.pedirTexto(2, "Nome do objeto", selecionado()->nome);
+        }, nullptr});
+        y += 46;
+        campoNumero(x, y, cw, "Pos X", o->pos.x, 1.0f, [this](float v){ if (auto* s = selecionado()) s->pos.x = v; }); y += 40;
+        campoNumero(x, y, cw, "Pos Z", o->pos.z, 1.0f, [this](float v){ if (auto* s = selecionado()) s->pos.z = v; }); y += 40;
+        campoNumero(x, y, cw, "Altura", o->pos.y, 0.5f, [this](float v){ if (auto* s = selecionado()) s->pos.y = v; }); y += 40;
+        campoNumero(x, y, cw, "Rotacao Y", o->rot.y, 15.0f, [this](float v){ if (auto* s = selecionado()) s->rot.y = v; }, "%.0f"); y += 40;
+        campoNumero(x, y, cw, "Escala X", o->escala.x, 0.25f, [this](float v){ if (auto* s = selecionado()) s->escala.x = clampf(v, 0.1f, 20); }, "%.2f"); y += 40;
+        campoNumero(x, y, cw, "Escala Y", o->escala.y, 0.25f, [this](float v){ if (auto* s = selecionado()) s->escala.y = clampf(v, 0.1f, 20); }, "%.2f"); y += 40;
+        campoNumero(x, y, cw, "Escala Z", o->escala.z, 0.25f, [this](float v){ if (auto* s = selecionado()) s->escala.z = clampf(v, 0.1f, 20); }, "%.2f"); y += 46;
+        // cor
+        rotulo(x, y, "COR"); y += 20;
+        const Color cores[] = {{1,1,1,1},{0.85f,0.25f,0.22f,1},{0.95f,0.6f,0.15f,1},{0.95f,0.85f,0.25f,1},
+                               {0.3f,0.75f,0.35f,1},{0.2f,0.55f,0.95f,1},{0.55f,0.35f,0.9f,1},{0.2f,0.2f,0.22f,1}};
+        for (int i = 0; i < 8; i++) {
+            float cx = x + i * (cw / 8);
+            rend.uiRetangulo(cx + 2, y, cw / 8 - 4, 28, cores[i]);
+            rend.uiBorda(cx + 2, y, cw / 8 - 4, 28, tema::borda(), 1.0f);
+            Color c = cores[i];
+            hits.push_back({cx, y, cw / 8, 28, [this, c]{
+                if (auto* s = selecionado()) { s->cor = c; s->usarCor = true; }
+            }, nullptr});
+        }
+        y += 40;
+        botaoAcao(x, y, cw/2 - 4, 34, o->apoiar ? "Apoiar: sim" : "Apoiar: nao",
+                  [this]{ if (auto* s = selecionado()) s->apoiar = !s->apoiar; }, o->apoiar);
+        botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 34, "Sem textura",
+                  [this]{ if (auto* s = selecionado()) s->textura.clear(); });
+        y += 44;
+        rotulo(x, y, "TEXTURA DO OBJETO"); y += 20;
+        float alturaDisp = std::max(70.0f, H - y - 14);
+        gradeMateriais(x, y, cw, alturaDisp, rolagemMateriais,
+            [this](int idx){ if (auto* s = selecionado()) s->textura = materiais()[idx].id; },
+            o->textura.empty() || o->textura.rfind("img:", 0) == 0 ? -1 : indiceMaterial(o->textura));
+    }
+
+    void desenharMenuExportar(float W, float H) {
+        float w = 420, h = 330;
+        float x = (W - w) / 2, y = (H - h) / 2;
+        painelBase(x, y, w, h, "Exportar mapa");
+        float cx = x + 18, cy = y + 52, cw = w - 36;
+        rotulo(cx, cy, "Pacote completo (.json): terreno, pintura,"); cy += 20;
+        rotulo(cx, cy, "objetos, assets, texturas e ambiente."); cy += 28;
+        botaoAcao(cx, cy, cw, 42, "Exportar pacote completo", [this]{ exportar("json"); menuExportar = false; }, false, "package");
+        cy += 54;
+        rotulo(cx, cy, "Script Lua: recria o mapa no Roblox"); cy += 20;
+        rotulo(cx, cy, "Studio / Rustudio (assets viram marcadores)."); cy += 28;
+        botaoAcao(cx, cy, cw, 42, "Exportar script Lua", [this]{ exportar("lua"); menuExportar = false; }, false, "file-export");
+        cy += 54;
+        botaoAcao(cx, cy, cw, 42, "Foto do mapa (PNG)", [this]{ exportar("png"); menuExportar = false; }, false, "camera");
+        cy += 54;
+        botaoAcao(cx, cy, cw, 38, "Fechar", [this]{ menuExportar = false; });
+    }
+
+    void desenharMenuMapas(float W, float H) {
+        float w = 440, h = 400;
+        float x = (W - w) / 2, y = (H - h) / 2;
+        painelBase(x, y, w, h, "Meus mapas");
+        float cx = x + 18, cy = y + 52, cw = w - 36;
+        botaoAcao(cx, cy, cw/2 - 4, 40, "Novo mapa", [this]{
+            mapa = MapData(); terreno.mapa = &mapa;
+            terreno.inicializarPadrao(); mapaExemplo();
+            selId = -1; limparCaches(); menuMapas = false;
+        }, false, "plus");
+        botaoAcao(cx + cw/2 + 4, cy, cw/2 - 4, 40, "Renomear", [this]{
+            if (plat.pedirTexto) plat.pedirTexto(1, "Nome do mapa", mapa.nome);
+        }, false, "pencil");
+        cy += 50;
+        botaoAcao(cx, cy, cw, 40, "Importar pacote .json", [this]{
+            if (plat.abrirSeletor) plat.abrirSeletor("mapa");
+            menuMapas = false;
+        }, false, "file-import");
+        cy += 50;
+        botaoAcao(cx, cy, cw, 40, "Abrir exemplo", [this]{
+            abrirExemplo(); menuMapas = false;
+        }, false, "world");
+        cy += 52;
+        rotulo(cx, cy, "SALVOS NO APARELHO"); cy += 24;
+        std::error_code ec;
+        std::string pasta = pastaArquivos + "/mapas";
+        int mostrados = 0;
+        if (std::filesystem::exists(pasta, ec)) {
+            for (auto& entrada : std::filesystem::directory_iterator(pasta, ec)) {
+                if (mostrados >= 5) break;
+                std::string caminho = entrada.path().string();
+                std::string nome = entrada.path().stem().string();
+                botaoAcao(cx, cy, cw, 38, nome, [this, caminho]{
+                    if (carregarArquivo(caminho, true)) avisar("Mapa aberto");
+                    menuMapas = false;
+                }, false, "world");
+                cy += 44; mostrados++;
+            }
+        }
+        if (mostrados == 0) { rotulo(cx, cy, "Nenhum mapa salvo ainda."); cy += 24; }
+        botaoAcao(cx, y + h - 52, cw, 38, "Fechar", [this]{ menuMapas = false; });
+    }
+
+    void desenharBarraStatus(float W, float H) {
+        float h = 28, y = H - h;
+        rend.uiRetangulo(0, y, W, h, tema::fundoPainel());
+        rend.uiRetangulo(0, y, W, 1, tema::borda());
+        std::string txt = mapa.nome + "  -  " + std::to_string(mapa.objetos.size()) + " objetos";
+        if (auto* o = selecionado()) txt += "  -  selecionado: " + o->nome;
+        txt += "  -  autosave ativo";
+        rend.uiTexto(12, y + 7, txt, tema::tamanhoFontePequena(), tema::textoFraco());
+    }
+
+    void desenharCompasso(float W) {
+        float cx = W - (painelDireito ? tema::larguraPainel() + 44 : 44);
+        float cy = tema::alturaBarraTopo() + 44;
+        rend.uiCirculo(cx, cy, 30, {0,0,0,0.28f});
+        float yaw = deg2rad(camYaw);
+        // projeta eixos do mundo na tela (aprox. ortografica)
+        auto eixo = [&](Vec3 dir, Color cor, const char* rot) {
+            Vec3 frente = (alvoCamera() - posCamera()).normalized();
+            Vec3 direita = cross(frente, {0,1,0}).normalized();
+            Vec3 cima = cross(direita, frente);
+            float sx = dot(dir, direita), sy = dot(dir, cima);
+            float ex = cx + sx * 24, ey = cy - sy * 24;
+            rend.uiCirculo(ex, ey, 8, cor);
+            rend.uiTexto(ex - 4, ey - 6, rot, 12, tema::texto());
+        };
+        eixo({1,0,0}, tema::eixoX(), "X");
+        eixo({0,1,0}, tema::eixoY(), "Y");
+        eixo({0,0,1}, tema::eixoZ(), "Z");
+        (void)yaw;
+    }
+
+    void desenharUiPlay(float W, float H) {
+        botaoAcao(14, 12, 130, 44, "Parar", [this]{ modoPlay = false; }, false, "player-stop");
+        // joystick
+        float jx = 110, jy = H - 120, jr = 62;
+        rend.uiCirculo(jx, jy, jr, {1,1,1,0.14f});
+        rend.uiCirculo(jx + joystick.x * 34, jy + joystick.y * 34, 30, {1,1,1,0.30f});
+        hits.push_back({jx - jr, jy - jr, jr * 2, jr * 2, nullptr,
+            [this, jx, jy](float){ (void)jx; (void)jy; }});
+        // botão pular
+        rend.uiCirculo(W - 100, H - 110, 44, {1,1,1,0.20f});
+        rend.uiTexto(W - 100 - rend.larguraTexto("PULAR", 14) / 2, H - 117, "PULAR", 14, tema::texto());
+        hits.push_back({W - 144, H - 154, 88, 88, [this]{ puloPedido = true; }, nullptr});
+        if (avisoTempo > 0 && !aviso.empty()) {
+            float w = rend.larguraTexto(aviso, tema::tamanhoFonte()) + 28;
+            rend.uiRetangulo((W - w) / 2, 14, w, 40, tema::fundoPainel2());
+            rend.uiTexto((W - w) / 2 + 14, 26, aviso, tema::tamanhoFonte(), tema::texto());
+        }
+    }
+
+    void desenharIconesUi() {
+        if (iconesUi.empty()) return;
+        // desenha ícones texturizados por cima da UI (shader de malha 2D via UI batch próprio)
+        // Reusa o programa de UI com textura através de quads coloridos não é possível;
+        // então desenhamos com o programa de malha em espaço de tela usando triângulos.
+        // Implementação simples: um quad por ícone com o shader de UI texturizado.
+        // (O programa é criado sob demanda.)
+        static GLuint prog = 0;
+        if (!prog) {
+            prog = criarPrograma(
+                "#version 300 es\nlayout(location=0) in vec2 aPos; layout(location=1) in vec2 aUv;\n"
+                "out vec2 vUv; void main(){ vUv=aUv; gl_Position=vec4(aPos,0.0,1.0); }",
+                "#version 300 es\nprecision mediump float; in vec2 vUv;\n"
+                "uniform sampler2D uTex; uniform vec4 uCor; out vec4 frag;\n"
+                "void main(){ vec4 t=texture(uTex,vUv); frag=vec4(uCor.rgb, t.a*uCor.a); }");
+        }
+        glDisable(GL_DEPTH_TEST);
+        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glUseProgram(prog);
+        for (auto& ic : iconesUi) {
+            float x0 = ic.x / rend.largura * 2 - 1, x1 = (ic.x + ic.w) / rend.largura * 2 - 1;
+            float y0 = 1 - ic.y / rend.altura * 2, y1 = 1 - (ic.y + ic.h) / rend.altura * 2;
+            float verts[] = {x0,y0,0,0, x1,y0,1,0, x1,y1,1,1, x0,y0,0,0, x1,y1,1,1, x0,y1,0,1};
+            GLuint vao, vbo;
+            glGenVertexArrays(1, &vao); glGenBuffers(1, &vbo);
+            glBindVertexArray(vao);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo);
+            glBufferData(GL_ARRAY_BUFFER, sizeof verts, verts, GL_STREAM_DRAW);
+            glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, nullptr);
+            glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void*)8);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, ic.tex);
+            glUniform1i(glGetUniformLocation(prog, "uTex"), 0);
+            glUniform4f(glGetUniformLocation(prog, "uCor"), ic.cor.r, ic.cor.g, ic.cor.b, ic.cor.a);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glBindVertexArray(0);
+            glDeleteBuffers(1, &vbo); glDeleteVertexArrays(1, &vao);
+        }
+        glDisable(GL_BLEND);
+        glEnable(GL_DEPTH_TEST);
+        iconesUi.clear();
+    }
+
+    void duplicarSelecionado() {
+        auto* o = selecionado(); if (!o) return;
+        MapObject copia = *o;
+        copia.id = mapa.proximoId++;
+        copia.nome = o->nome + " copia";
+        copia.pos.x += 4; copia.pos.z += 4;
+        mapa.objetos.push_back(copia);
+        selId = copia.id;
+    }
+    void apagarSelecionado() {
+        mapa.objetos.erase(std::remove_if(mapa.objetos.begin(), mapa.objetos.end(),
+            [this](const MapObject& o){ return o.id == selId; }), mapa.objetos.end());
+        selId = -1;
+    }
+
+public:
+    // ---------------- toque ----------------
+    // acao: 0 desceu, 1 moveu, 2 subiu, 3 cancelou
+    void toque(int acao, int id, float x, float y) {
+        if (acao == 0) {
+            Toque t; t.id = id; t.x = t.xIni = x; t.y = t.yIni = y;
+            // UI primeiro (último hit desenhado tem prioridade)
+            for (int i = (int)hits.size() - 1; i >= 0; i--) {
+                auto& h = hits[i];
+                if (x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h) {
+                    t.naUi = true;
+                    if (h.arrastar) { sliderAtivo = h.arrastar; h.arrastar(x); }
+                    else if (h.acao) h.acao();
+                    break;
+                }
+            }
+            toques.push_back(t);
+            if (!t.naUi && toques.size() == 1) comecarArrastoCena(x, y);
+            if (toques.size() == 2) {
+                pincaDist = distanciaToques();
+                pintando = false; arrastandoObjeto = -1;
+            }
+        } else if (acao == 1) {
+            Toque* t = nullptr;
+            for (auto& tt : toques) if (tt.id == id) t = &tt;
+            if (!t) return;
+            float dx = x - t->x, dy = y - t->y;
+            t->x = x; t->y = y;
+            if (sliderAtivo && t->naUi) { sliderAtivo(x); return; }
+            if (t->naUi) {
+                // rolagem vertical de listas/painéis
+                if (x < tema::larguraPainel()) {
+                    rolagemMateriais = std::max(0.0f, rolagemMateriais - dy);
+                    rolagemObjetos = std::max(0.0f, rolagemObjetos - dy);
+                } else if (x > rend.largura - tema::larguraPainel()) {
+                    rolagemExplorer = std::max(0.0f, rolagemExplorer - dy);
+                }
+                return;
+            }
+            if (modoPlay) { moverPlay(dx, dy, x, y); return; }
+            if (toques.size() >= 2) {
+                float d = distanciaToques();
+                if (pincaDist > 0 && d > 0)
+                    camDist = clampf(camDist * pincaDist / d, 12, 260);
+                pincaDist = d;
+                camYaw -= dx * 0.25f;
+                return;
+            }
+            moverArrastoCena(x, y, dx, dy);
+        } else if (acao == 2 || acao == 3) {
+            Toque* t = nullptr;
+            for (auto& tt : toques) if (tt.id == id) t = &tt;
+            if (t && !t->naUi && !modoPlay) {
+                float dist = std::sqrt((x - t->xIni) * (x - t->xIni) + (y - t->yIni) * (y - t->yIni));
+                if (dist < 14 && ferramenta == Ferramenta::Mover) selecionarNaTela(x, y);
+            }
+            toques.erase(std::remove_if(toques.begin(), toques.end(),
+                [id](const Toque& tt){ return tt.id == id; }), toques.end());
+            if (toques.empty()) {
+                sliderAtivo = nullptr;
+                pintando = false;
+                arrastandoObjeto = -1;
+                joystick = {0, 0};
+            }
+        }
+    }
+
+private:
+    float distanciaToques() {
+        if (toques.size() < 2) return 0;
+        float dx = toques[0].x - toques[1].x, dy = toques[0].y - toques[1].y;
+        return std::sqrt(dx * dx + dy * dy);
+    }
+
+    void moverPlay(float dx, float dy, float x, float y) {
+        float jx = 110, jy = rend.altura - 120;
+        // toque perto do joystick controla o movimento; longe gira a câmera
+        float distJoy = std::sqrt((x - jx) * (x - jx) + (y - jy) * (y - jy));
+        if (distJoy < 130) {
+            joystick.x = clampf((x - jx) / 55.0f, -1, 1);
+            joystick.y = clampf((y - jy) / 55.0f, -1, 1);
+        } else {
+            jogadorYaw -= dx * 0.35f;
+            camPitch = clampf(camPitch + dy * 0.25f, 5, 70);
+        }
+    }
+
+    void comecarArrastoCena(float x, float y) {
+        Ray r = raioDaTela(x, y);
+        Vec3 ponto;
+        if (ferramenta == Ferramenta::Pintar || ferramenta == Ferramenta::Esculpir) {
+            if (terreno.raycast(r, ponto)) {
+                empurrarDesfazer();
+                pintando = true;
+                ultimoPontoPincel = ponto;
+                aplicarPincel(ponto);
+            }
+            return;
+        }
+        if (ferramenta == Ferramenta::Mover) {
+            int id = objetoNaTela(x, y);
+            if (id >= 0) {
+                selId = id;
+                if (terreno.raycast(r, ponto)) {
+                    arrastandoObjeto = id;
+                    auto* o = selecionado();
+                    arrastoOffset = {o->pos.x - ponto.x, 0, o->pos.z - ponto.z};
+                }
+            }
+        }
+    }
+
+    void moverArrastoCena(float x, float y, float dx, float dy) {
+        Ray r = raioDaTela(x, y);
+        Vec3 ponto;
+        // atualiza indicador do pincel
+        if (terreno.raycast(r, ponto)) { pontoPincel = ponto; pincelVisivel = true; }
+        else pincelVisivel = false;
+        if (pintando) {
+            if (terreno.raycast(r, ponto)) {
+                float dist = (ponto - ultimoPontoPincel).length();
+                int passos = std::max(1, (int)(dist / std::max(1.0f, pincelRaio * 0.35f)));
+                for (int i = 1; i <= passos; i++) {
+                    Vec3 p = ultimoPontoPincel + (ponto - ultimoPontoPincel) * (i / (float)passos);
+                    aplicarPincel(p);
+                }
+                ultimoPontoPincel = ponto;
+            }
+            return;
+        }
+        if (arrastandoObjeto >= 0) {
+            if (terreno.raycast(r, ponto)) {
+                for (auto& o : mapa.objetos)
+                    if (o.id == arrastandoObjeto) {
+                        float T = mapa.terrenoTamanho / 2 - 1;
+                        o.pos.x = clampf(ponto.x + arrastoOffset.x, -T, T);
+                        o.pos.z = clampf(ponto.z + arrastoOffset.z, -T, T);
+                    }
+            }
+            return;
+        }
+        // orbitar câmera
+        camYaw -= dx * 0.32f;
+        camPitch = clampf(camPitch + dy * 0.28f, 6, 82);
+    }
+
+    void aplicarPincel(Vec3 ponto) {
+        if (ferramenta == Ferramenta::Pintar) {
+            terreno.pintarCirculo(ponto.x, ponto.z, pincelRaio, materialSel, pincelForca);
+            mapa.chaoTextura.clear();
+        } else if (ferramenta == Ferramenta::Esculpir) {
+            float alvo = terreno.alturaEm(ponto.x, ponto.z);
+            terreno.esculpir(ponto.x, ponto.z, pincelRaio,
+                             pincelForca * (modoEsculpir <= 1 ? 1.6f : 1.0f),
+                             modoEsculpir, alvo);
+        }
+    }
+
+    int objetoNaTela(float x, float y) {
+        Ray r = raioDaTela(x, y);
+        int melhor = -1;
+        float melhorDist = 1e9f;
+        for (auto& o : mapa.objetos) {
+            Vec3 mn, mx;
+            malhaDoObjeto(o, mn, mx);
+            Vec3 pos{o.pos.x, baseObjeto(o), o.pos.z};
+            Vec3 lo{pos.x + mn.x * o.escala.x, pos.y + mn.y * o.escala.y, pos.z + mn.z * o.escala.z};
+            Vec3 hi{pos.x + mx.x * o.escala.x, pos.y + mx.y * o.escala.y, pos.z + mx.z * o.escala.z};
+            // expande um pouco para facilitar o toque
+            lo = lo - Vec3{0.6f, 0.6f, 0.6f}; hi = hi + Vec3{0.6f, 0.6f, 0.6f};
+            float d = rayAabb(r, lo, hi);
+            if (d >= 0 && d < melhorDist) { melhorDist = d; melhor = o.id; }
+        }
+        return melhor;
+    }
+    void selecionarNaTela(float x, float y) {
+        int id = objetoNaTela(x, y);
+        if (id >= 0) selId = id;
+    }
+};
+
+} // namespace mf

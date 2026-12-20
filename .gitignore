@@ -1,0 +1,15 @@
+.gradle/
+build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+.DS_Store
+local.properties
+
+# PNGs gerados a partir dos .b64 no build
+android/app/src/main/assets/icons/*.png
+android/app/src/main/res/drawable/ic_launcher.png
+assets/icons/png-48/
+assets/icons/png-96/
+docs/ui-mockup.png
