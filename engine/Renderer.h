@@ -78,6 +78,10 @@ public:
     float alturaUi() const { return altura / uiEscala; }
     float tempo = 0;
     AmbienteRender amb;
+    bool sombraOk = false;       // FBO de sombra criado e completo
+    bool sombraAtiva = false;    // sombra valida neste frame
+    Mat4 luzVP;
+    static constexpr int SOMBRA_RES = 1536;
 
     void inicializar() {
         progMalha = criarPrograma(VS_MALHA, FS_MALHA);
@@ -85,6 +89,8 @@ public:
         progAgua = criarPrograma(VS_AGUA, FS_AGUA);
         progUi = criarPrograma(VS_UI, FS_UI);
         progParticula = criarPrograma(VS_PART, FS_PART);
+        progSombra = criarPrograma(VS_SOMBRA, FS_SOMBRA);
+        criarSombra();
         glGenVertexArrays(1, &vaoVazio);
         // textura branca 1x1
         uint8_t branco[4] = {255, 255, 255, 255};
@@ -94,6 +100,54 @@ public:
         glEnable(GL_DEPTH_TEST);
         glEnable(GL_CULL_FACE);
         glCullFace(GL_BACK);
+    }
+
+    // Mapa de sombras: textura de profundidade + FBO. Se algo falhar (driver),
+    // sombraOk fica false e o app segue sem sombras.
+    void criarSombra() {
+        glGenTextures(1, &texSombra);
+        glBindTexture(GL_TEXTURE_2D, texSombra);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, SOMBRA_RES, SOMBRA_RES, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &fboSombra);
+        glBindFramebuffer(GL_FRAMEBUFFER, fboSombra);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, texSombra, 0);
+        GLenum nenhum = GL_NONE;
+        glDrawBuffers(1, &nenhum); glReadBuffer(GL_NONE);
+        sombraOk = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (!sombraOk) fprintf(stderr, "MAPFORGE: sombras indisponiveis neste aparelho\n");
+    }
+    // Prepara a passada de sombra: ortografica olhando ao longo da luz, cobrindo a esfera (centro,raio)
+    void comecarSombra(Vec3 centro, float raio) {
+        Vec3 d = amb.dirSol.normalized();
+        Vec3 olho = centro + d * (raio * 2.0f);
+        Vec3 cima = std::fabs(d.y) > 0.95f ? Vec3{0, 0, 1} : Vec3{0, 1, 0};
+        luzVP = Mat4::multiply(Mat4::ortho(-raio, raio, -raio, raio, 0.5f, raio * 4.0f), Mat4::lookAt(olho, centro, cima));
+        GLint fboAnterior = 0; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fboAnterior); fboGuardado = (GLuint)fboAnterior;
+        glBindFramebuffer(GL_FRAMEBUFFER, fboSombra);
+        glViewport(0, 0, SOMBRA_RES, SOMBRA_RES);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_DEPTH_TEST); glDepthMask(GL_TRUE);
+        glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(2.0f, 4.0f);
+        glUseProgram(progSombra);
+        glUniformMatrix4fv(glGetUniformLocation(progSombra, "uLuzVP"), 1, GL_FALSE, luzVP.m);
+    }
+    void desenharMalhaSombra(const GpuMesh& m, const Mat4& modelo) {
+        if (!m.vao || m.indices == 0) return;
+        glUniformMatrix4fv(glGetUniformLocation(progSombra, "uModelo"), 1, GL_FALSE, modelo.m);
+        glBindVertexArray(m.vao);
+        glDrawElements(GL_TRIANGLES, m.indices, GL_UNSIGNED_INT, nullptr);
+        glBindVertexArray(0);
+    }
+    void terminarSombra() {
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glBindFramebuffer(GL_FRAMEBUFFER, fboGuardado);
+        glViewport(0, 0, largura, altura);
+        sombraAtiva = true;
     }
 
     GLuint criarTextura(const uint8_t* rgba, int w, int h, bool repetir = true) {
@@ -134,7 +188,18 @@ public:
         glClearColor(amb.corNevoa.r, amb.corNevoa.g, amb.corNevoa.b, 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         vpAtual = viewProj; camAtual = posCamera;
+        if (!locOk) { buscarLocs(); }
         desenharCeu();
+    }
+
+    // Cache das localizacoes de uniform do programa de malha (hot path)
+    void buscarLocs() {
+        auto L = [&](const char* n) { return glGetUniformLocation(progMalha, n); };
+        lMVP = L("uMVP"); lModelo = L("uModelo"); lDirSol = L("uDirSol"); lCorSol = L("uCorSol");
+        lAmbiente = L("uAmbiente"); lNevoa = L("uNevoa"); lNevoaDist = L("uNevoaDist"); lCam = L("uCam");
+        lCor = L("uCor"); lUvRep = L("uUvRep"); lEmissivo = L("uEmissivo"); lBrilho = L("uBrilho");
+        lTex = L("uTex"); lSombra = L("uSombra"); lLuzVP = L("uLuzVP"); lSombraOn = L("uSombraOn");
+        locOk = true;
     }
 
     void desenharCeu() {
@@ -162,23 +227,29 @@ public:
                        Color corObjeto, float uvRep = 1.0f, float emissivo = 0.0f,
                        float alfa = 1.0f) {
         if (!m.vao || m.indices == 0) return;
+        if (!locOk) buscarLocs();
         glUseProgram(progMalha);
         Mat4 mvp = Mat4::multiply(vpAtual, modelo);
-        glUniformMatrix4fv(glGetUniformLocation(progMalha, "uMVP"), 1, GL_FALSE, mvp.m);
-        glUniformMatrix4fv(glGetUniformLocation(progMalha, "uModelo"), 1, GL_FALSE, modelo.m);
-        glUniform3f(glGetUniformLocation(progMalha, "uDirSol"), amb.dirSol.x, amb.dirSol.y, amb.dirSol.z);
-        glUniform3f(glGetUniformLocation(progMalha, "uCorSol"), amb.corSol.r, amb.corSol.g, amb.corSol.b);
-        glUniform3f(glGetUniformLocation(progMalha, "uAmbiente"), amb.corAmbiente.r, amb.corAmbiente.g, amb.corAmbiente.b);
-        glUniform3f(glGetUniformLocation(progMalha, "uNevoa"), amb.corNevoa.r, amb.corNevoa.g, amb.corNevoa.b);
-        glUniform2f(glGetUniformLocation(progMalha, "uNevoaDist"), amb.nevoaInicio, amb.nevoaFim);
-        glUniform3f(glGetUniformLocation(progMalha, "uCam"), camAtual.x, camAtual.y, camAtual.z);
-        glUniform4f(glGetUniformLocation(progMalha, "uCor"), corObjeto.r, corObjeto.g, corObjeto.b, alfa);
-        glUniform1f(glGetUniformLocation(progMalha, "uUvRep"), uvRep);
-        glUniform1f(glGetUniformLocation(progMalha, "uEmissivo"), emissivo);
-        glUniform1f(glGetUniformLocation(progMalha, "uBrilho"), amb.brilho);
+        glUniformMatrix4fv(lMVP, 1, GL_FALSE, mvp.m);
+        glUniformMatrix4fv(lModelo, 1, GL_FALSE, modelo.m);
+        glUniform3f(lDirSol, amb.dirSol.x, amb.dirSol.y, amb.dirSol.z);
+        glUniform3f(lCorSol, amb.corSol.r, amb.corSol.g, amb.corSol.b);
+        glUniform3f(lAmbiente, amb.corAmbiente.r, amb.corAmbiente.g, amb.corAmbiente.b);
+        glUniform3f(lNevoa, amb.corNevoa.r, amb.corNevoa.g, amb.corNevoa.b);
+        glUniform2f(lNevoaDist, amb.nevoaInicio, amb.nevoaFim);
+        glUniform3f(lCam, camAtual.x, camAtual.y, camAtual.z);
+        glUniform4f(lCor, corObjeto.r, corObjeto.g, corObjeto.b, alfa);
+        glUniform1f(lUvRep, uvRep);
+        glUniform1f(lEmissivo, emissivo);
+        glUniform1f(lBrilho, amb.brilho);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, (sombraAtiva && sombraOk) ? texSombra : texBranca);
+        glUniform1i(lSombra, 1);
+        glUniformMatrix4fv(lLuzVP, 1, GL_FALSE, luzVP.m);
+        glUniform1f(lSombraOn, (sombraAtiva && sombraOk) ? 1.0f : 0.0f);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, textura ? textura : texBranca);
-        glUniform1i(glGetUniformLocation(progMalha, "uTex"), 0);
+        glUniform1i(lTex, 0);
         if (alfa < 0.999f) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
         glBindVertexArray(m.vao);
         glDrawElements(GL_TRIANGLES, m.indices, GL_UNSIGNED_INT, nullptr);
@@ -197,10 +268,12 @@ public:
         glUniform3f(glGetUniformLocation(progAgua, "uNevoa"), amb.corNevoa.r, amb.corNevoa.g, amb.corNevoa.b);
         glUniform2f(glGetUniformLocation(progAgua, "uNevoaDist"), amb.nevoaInicio, amb.nevoaFim);
         glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDisable(GL_CULL_FACE); // o plano da agua tem enrolamento horario: sem isso sumia vista de cima
         glDepthMask(GL_FALSE);
         glBindVertexArray(vaoVazio);
         glDrawArrays(GL_TRIANGLES, 0, 6);
         glDepthMask(GL_TRUE);
+        glEnable(GL_CULL_FACE);
         glDisable(GL_BLEND);
     }
 
@@ -213,6 +286,8 @@ public:
         for (uint32_t i = 0; i < pontos.size(); i++) m.indices.push_back(i);
         GpuMesh g; g.enviar(m);
         glUseProgram(progMalha);
+        glUniform1f(glGetUniformLocation(progMalha, "uSombraOn"), 0.0f);
+        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); // alfa da grade/gizmo agora vale
         glUniformMatrix4fv(glGetUniformLocation(progMalha, "uMVP"), 1, GL_FALSE, vpAtual.m);
         Mat4 id = Mat4::identity();
         glUniformMatrix4fv(glGetUniformLocation(progMalha, "uModelo"), 1, GL_FALSE, id.m);
@@ -232,6 +307,7 @@ public:
         glBindVertexArray(g.vao);
         glDrawElements(GL_LINES, g.indices, GL_UNSIGNED_INT, nullptr);
         glBindVertexArray(0);
+        glDisable(GL_BLEND);
         g.liberar();
     }
 
@@ -394,7 +470,11 @@ public:
     }
 
 private:
-    GLuint progMalha = 0, progCeu = 0, progAgua = 0, progUi = 0, progParticula = 0;
+    GLuint progMalha = 0, progCeu = 0, progAgua = 0, progUi = 0, progParticula = 0, progSombra = 0;
+    GLuint fboSombra = 0, texSombra = 0, fboGuardado = 0;
+    bool locOk = false;
+    GLint lMVP = -1, lModelo = -1, lDirSol = -1, lCorSol = -1, lAmbiente = -1, lNevoa = -1, lNevoaDist = -1, lCam = -1,
+          lCor = -1, lUvRep = -1, lEmissivo = -1, lBrilho = -1, lTex = -1, lSombra = -1, lLuzVP = -1, lSombraOn = -1;
     GLuint vaoVazio = 0, texBranca = 0;
     std::unordered_map<std::string, GLuint> texMateriais;
     Mat4 vpAtual;
@@ -405,29 +485,47 @@ layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNorm;
 layout(location=2) in vec2 aUv;
 layout(location=3) in vec3 aCor;
-uniform mat4 uMVP; uniform mat4 uModelo;
-out vec3 vNorm; out vec2 vUv; out vec3 vCor; out vec3 vMundo;
+uniform mat4 uMVP; uniform mat4 uModelo; uniform mat4 uLuzVP;
+out vec3 vNorm; out vec2 vUv; out vec3 vCor; out vec3 vMundo; out vec4 vLuz;
 void main(){
   vec4 mundo = uModelo * vec4(aPos,1.0);
   vMundo = mundo.xyz;
   vNorm = normalize(mat3(uModelo) * aNorm);
   vUv = aUv; vCor = aCor;
+  vLuz = uLuzVP * mundo;
   gl_Position = uMVP * vec4(aPos,1.0);
 })";
     static constexpr const char* FS_MALHA = R"(#version 300 es
-precision mediump float;
-in vec3 vNorm; in vec2 vUv; in vec3 vCor; in vec3 vMundo;
-uniform sampler2D uTex;
+precision highp float;
+in vec3 vNorm; in vec2 vUv; in vec3 vCor; in vec3 vMundo; in vec4 vLuz;
+uniform sampler2D uTex; uniform sampler2D uSombra;
 uniform vec3 uDirSol; uniform vec3 uCorSol; uniform vec3 uAmbiente;
 uniform vec3 uNevoa; uniform vec2 uNevoaDist; uniform vec3 uCam;
 uniform vec4 uCor; uniform float uUvRep; uniform float uEmissivo; uniform float uBrilho;
+uniform float uSombraOn;
 out vec4 frag;
+float sombra(vec3 n, vec3 l){
+  if (uSombraOn < 0.5) return 1.0;
+  vec3 p = vLuz.xyz / vLuz.w * 0.5 + 0.5;
+  if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 || p.z > 1.0) return 1.0;
+  float vies = max(0.0006, 0.0025 * (1.0 - max(dot(n, l), 0.0)));
+  vec2 t = 1.0 / vec2(textureSize(uSombra, 0));
+  float s = 0.0;
+  for (int x = -1; x <= 1; x++)
+    for (int y = -1; y <= 1; y++)
+      s += (p.z - vies > texture(uSombra, p.xy + vec2(float(x), float(y)) * t).r) ? 0.0 : 1.0;
+  return s / 9.0;
+}
 void main(){
   vec4 tex = texture(uTex, vUv * uUvRep);
   vec3 base = vCor * tex.rgb * uCor.rgb;
   vec3 n = normalize(vNorm);
-  float dif = max(dot(n, normalize(uDirSol)), 0.0);
-  vec3 luz = uAmbiente + uCorSol * dif;
+  vec3 l = normalize(uDirSol);
+  float dif = max(dot(n, l), 0.0);
+  float sol = sombra(n, l);
+  // luz hemisferica: topo recebe ambiente cheio, faces viradas para baixo escurecem
+  float hemi = 0.72 + 0.28 * n.y;
+  vec3 luz = uAmbiente * hemi + uCorSol * dif * sol;
   vec3 cor = base * luz * uBrilho;
   cor = mix(cor, base * 1.6, uEmissivo);
   float dist = length(uCam - vMundo);
@@ -435,6 +533,13 @@ void main(){
   cor = mix(cor, uNevoa, f);
   frag = vec4(cor, uCor.a * tex.a);
 })";
+    static constexpr const char* VS_SOMBRA = R"(#version 300 es
+layout(location=0) in vec3 aPos;
+uniform mat4 uLuzVP; uniform mat4 uModelo;
+void main(){ gl_Position = uLuzVP * uModelo * vec4(aPos, 1.0); })";
+    static constexpr const char* FS_SOMBRA = R"(#version 300 es
+precision mediump float;
+void main(){})";
     static constexpr const char* VS_TELA = R"(#version 300 es
 out vec2 vUv;
 void main(){

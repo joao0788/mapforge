@@ -34,7 +34,7 @@ inline Color selecao3d()      { return {0.851f, 0.557f, 0.290f, 1.0f}; }
 // 2400x1080 a UI desenha 1.5x maior e os painéis ganham largura real.
 inline float alturaBarraTopo()  { return 54.0f; }
 inline float larguraColunaModos(){ return 74.0f; }
-inline float larguraPainelPadrao(){ return 308.0f; }
+inline float larguraPainelPadrao(){ return 348.0f; }
 inline float larguraPainelMin() { return 224.0f; }
 inline float larguraPainelMax() { return 560.0f; }
 inline float alturaBotao()      { return 42.0f; }

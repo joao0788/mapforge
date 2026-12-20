@@ -124,13 +124,29 @@ struct Terrain {
         return 0.5f + 0.5f * std::cos(3.14159265f * u);
     }
 
-    // modo: 0 levantar, 1 abaixar, 2 suavizar, 3 achatar, 4 plato (degraus)
+    // Faixa de indices da grade coberta por um pincel (so varre o que importa)
+    void faixaPincel(float cx, float cz, float raio, int& i0, int& i1, int& j0, int& j1) const {
+        int n = N();
+        float p = passo();
+        i0 = std::max(0, (int)std::floor((cx - raio + tamanho()/2) / p));
+        i1 = std::min(n - 1, (int)std::ceil((cx + raio + tamanho()/2) / p));
+        j0 = std::max(0, (int)std::floor((cz - raio + tamanho()/2) / p));
+        j1 = std::min(n - 1, (int)std::ceil((cz + raio + tamanho()/2) / p));
+    }
+
+    int ruidoSeed = 1; // seed do pincel de ruido
+
+    // modo: 0 levantar, 1 abaixar, 2 suavizar, 3 achatar, 4 plato (degraus), 5 ruido
     void esculpir(float cx, float cz, float raio, float forca, int modo, float alvo = 0,
                   int forma = 0, float suavidade = 0.6f) {
         int n = N();
-        std::vector<float> copia = (modo == 2) ? mapa->alturas : std::vector<float>();
-        for (int j = 0; j < n; j++)
-            for (int i = 0; i < n; i++) {
+        int i0, i1, j0, j1;
+        faixaPincel(cx, cz, raio, i0, i1, j0, j1);
+        if (i0 > i1 || j0 > j1) return;
+        std::vector<float> copia;
+        if (modo == 2) copia = mapa->alturas; // suavizar le os vizinhos do estado anterior
+        for (int j = j0; j <= j1; j++)
+            for (int i = i0; i <= i1; i++) {
                 float x = -tamanho()/2 + i * passo();
                 float z = -tamanho()/2 + j * passo();
                 float peso = pesoPincel(x - cx, z - cz, raio, forma, suavidade);
@@ -142,6 +158,10 @@ struct Terrain {
                 else if (modo == 4) { // plato: quantiza em degraus de 2.5
                     float degrau = std::round(h / 2.5f) * 2.5f;
                     h = lerpf(h, degrau, clampf(forca * 0.65f, 0, 1) * peso);
+                }
+                else if (modo == 5) { // ruido: relevo irregular (rocha, dunas, terreno acidentado)
+                    float r = fbm(x * 0.22f + 31.0f, z * 0.22f + 17.0f, ruidoSeed, 3);
+                    h += (r - 0.5f) * 2.0f * forca * peso;
                 }
                 else if (modo == 2) {
                     float soma = 0; int cont = 0;
@@ -156,6 +176,127 @@ struct Terrain {
                 h = clampf(h, -12.0f, 40.0f);
             }
         alturasSujas = true;
+    }
+
+    // Suaviza o terreno inteiro (passes de media 3x3). Bom depois de gerar/ruido.
+    void suavizarTudo(int passes = 1, float forca = 0.6f) {
+        int n = N();
+        for (int k = 0; k < passes; k++) {
+            std::vector<float> c = mapa->alturas;
+            for (int j = 0; j < n; j++)
+                for (int i = 0; i < n; i++) {
+                    float soma = 0; int cont = 0;
+                    for (int dj = -1; dj <= 1; dj++)
+                        for (int di = -1; di <= 1; di++) {
+                            int ii = i + di, jj = j + dj;
+                            if (ii < 0 || jj < 0 || ii >= n || jj >= n) continue;
+                            soma += c[jj * n + ii]; cont++;
+                        }
+                    float& h = mapa->alturas[j * n + i];
+                    h = lerpf(h, soma / cont, clampf(forca, 0, 1));
+                }
+        }
+        alturasSujas = true;
+    }
+
+    // Erosao termica: o material das encostas mais ingremes que o angulo de
+    // repouso escorrega para os vizinhos mais baixos (conserva a massa).
+    // anguloGraus: inclinacao maxima estavel; retorna a maior diferenca restante.
+    float erodir(int iteracoes, float anguloGraus = 32.0f, float taxa = 0.5f) {
+        int n = N();
+        float talude = std::tan(deg2rad(anguloGraus)) * passo();
+        float maiorDif = 0;
+        const int viz[8][2] = {{1,0},{-1,0},{0,1},{0,-1},{1,1},{-1,-1},{1,-1},{-1,1}};
+        std::vector<float> delta(n * n);
+        for (int it = 0; it < iteracoes; it++) {
+            std::fill(delta.begin(), delta.end(), 0.0f);
+            maiorDif = 0;
+            for (int j = 0; j < n; j++)
+                for (int i = 0; i < n; i++) {
+                    float h = mapa->alturas[j * n + i];
+                    float somaDif = 0, maxDif = 0;
+                    for (auto& v : viz) {
+                        int ii = i + v[0], jj = j + v[1];
+                        if (ii < 0 || jj < 0 || ii >= n || jj >= n) continue;
+                        float t = (v[0] && v[1]) ? talude * 1.4142f : talude;
+                        float d = h - mapa->alturas[jj * n + ii] - t;
+                        if (d > 0) { somaDif += d; maxDif = std::max(maxDif, d); }
+                    }
+                    if (somaDif <= 0) continue;
+                    maiorDif = std::max(maiorDif, maxDif);
+                    float mover = taxa * maxDif * 0.5f; // total que sai desta celula
+                    for (auto& v : viz) {
+                        int ii = i + v[0], jj = j + v[1];
+                        if (ii < 0 || jj < 0 || ii >= n || jj >= n) continue;
+                        float t = (v[0] && v[1]) ? talude * 1.4142f : talude;
+                        float d = h - mapa->alturas[jj * n + ii] - t;
+                        if (d <= 0) continue;
+                        float q = mover * d / somaDif;
+                        delta[j * n + i] -= q;
+                        delta[jj * n + ii] += q;
+                    }
+                }
+            for (int k = 0; k < n * n; k++) mapa->alturas[k] += delta[k];
+            if (maiorDif < 0.01f) break;
+        }
+        alturasSujas = true;
+        return maiorDif;
+    }
+
+    // Muda a resolucao da grade de alturas reamostrando (bilinear) sem perder o relevo.
+    bool redimensionar(int novoN) {
+        novoN = std::max(17, std::min(513, novoN));
+        int velho = N();
+        if (novoN == velho) return false;
+        std::vector<float> antigo = mapa->alturas;
+        if ((int)antigo.size() != velho * velho) antigo.assign(velho * velho, 0.0f);
+        std::vector<float> nova((size_t)novoN * novoN);
+        for (int j = 0; j < novoN; j++)
+            for (int i = 0; i < novoN; i++) {
+                float fx = i * (velho - 1) / (float)(novoN - 1);
+                float fz = j * (velho - 1) / (float)(novoN - 1);
+                int ix = std::min((int)fx, velho - 2), iz = std::min((int)fz, velho - 2);
+                float tx = fx - ix, tz = fz - iz;
+                auto H = [&](int a, int b) { return antigo[b * velho + a]; };
+                nova[(size_t)j * novoN + i] = lerpf(lerpf(H(ix, iz), H(ix + 1, iz), tx),
+                                                   lerpf(H(ix, iz + 1), H(ix + 1, iz + 1), tx), tz);
+            }
+        mapa->terrenoN = novoN;
+        mapa->alturas = std::move(nova);
+        alturasSujas = true;
+        return true;
+    }
+
+    // Muda a resolucao da textura de pintura (vizinho mais proximo / media ao reduzir)
+    bool redimensionarPintura(int novoPN) {
+        novoPN = std::max(64, std::min(1024, novoPN));
+        int velho = mapa->pinturaN;
+        if (novoPN == velho || (int)mapa->pintura.size() != velho * velho * 4) return false;
+        std::vector<uint8_t> nova((size_t)novoPN * novoPN * 4);
+        for (int j = 0; j < novoPN; j++)
+            for (int i = 0; i < novoPN; i++) {
+                float fx = (i + 0.5f) * velho / novoPN - 0.5f, fz = (j + 0.5f) * velho / novoPN - 0.5f;
+                fx = clampf(fx, 0, velho - 1.001f); fz = clampf(fz, 0, velho - 1.001f);
+                int ix = (int)fx, iz = (int)fz; float tx = fx - ix, tz = fz - iz;
+                for (int c = 0; c < 4; c++) {
+                    auto P = [&](int a, int b) { return (float)mapa->pintura[((size_t)b * velho + a) * 4 + c]; };
+                    float v = lerpf(lerpf(P(ix, iz), P(ix + 1, iz), tx), lerpf(P(ix, iz + 1), P(ix + 1, iz + 1), tx), tz);
+                    nova[((size_t)j * novoPN + i) * 4 + c] = (uint8_t)clampf(v + 0.5f, 0, 255);
+                }
+            }
+        mapa->pinturaN = novoPN;
+        mapa->pintura = std::move(nova);
+        pinturaSuja = true;
+        return true;
+    }
+
+    // Normal de um vertice da grade (diferencas centrais, sem chamar alturaEm)
+    Vec3 normalGrade(int i, int j) const {
+        int n = N();
+        auto H = [&](int a, int b) { return mapa->alturas[std::max(0, std::min(n - 1, b)) * n + std::max(0, std::min(n - 1, a))]; };
+        float e = passo();
+        float hx = H(i + 1, j) - H(i - 1, j), hz = H(i, j + 1) - H(i, j - 1);
+        return Vec3{-hx, 2 * e, -hz}.normalized();
     }
 
     void preencherMaterial(int matIdx) {

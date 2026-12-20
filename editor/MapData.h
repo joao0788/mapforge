@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <cmath>
 
 namespace mf {
 
@@ -61,6 +62,7 @@ struct CustomMesh {
     std::vector<float> pos;    // xyz por vértice
     std::vector<float> norm;   // xyz por vértice
     std::vector<float> uv;     // uv por vértice
+    std::vector<float> cor;    // rgb por vértice (opcional; vazio = cinza padrão)
     std::vector<uint32_t> idx;
     Vec3 mn{-1,-1,-1}, mx{1,1,1};
     bool vazio() const { return idx.empty(); }
@@ -88,6 +90,7 @@ struct Environment {
     float nivelAgua = 0.6f;
     std::string clima = "dia";   // dia, por_do_sol, noite, chuva, neve, vulcao
     float brilho = 1.0f;
+    bool sombras = true;         // sombras em tempo real (editor)
 };
 
 struct MapData {
@@ -137,7 +140,9 @@ inline std::vector<uint8_t> base64Decode(const std::string& s) {
         if (c >= 'A' && c <= 'Z') return c - 'A';
         if (c >= 'a' && c <= 'z') return c - 'a' + 26;
         if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+') return 62; if (c == '/') return 63; return -1;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
     };
     std::vector<uint8_t> r;
     int acc = 0, bits = 0;
@@ -152,7 +157,7 @@ inline std::vector<uint8_t> base64Decode(const std::string& s) {
 inline std::string mapaParaJson(const MapData& m) {
     std::string s;
     char buf[256];
-    s += "{\n\"formato\":\"mapforge\",\"versao\":1,\n";
+    s += "{\n\"formato\":\"mapforge\",\"versao\":2,\n";
     s += "\"nome\":\"" + jsonEscape(m.nome) + "\",\n";
     snprintf(buf, sizeof buf, "\"terrenoN\":%d,\"terrenoTamanho\":%.2f,\"pinturaN\":%d,\"proximoId\":%d,\n",
              m.terrenoN, m.terrenoTamanho, m.pinturaN, m.proximoId);
@@ -163,9 +168,10 @@ inline std::string mapaParaJson(const MapData& m) {
         snprintf(buf, sizeof buf, "%.3f", m.alturas[i]); s += buf;
     }
     s += "],\n\"pintura\":\"" + base64Encode(m.pintura.data(), m.pintura.size()) + "\",\n";
-    snprintf(buf, sizeof buf, "\"ambiente\":{\"hora\":%.2f,\"nevoa\":%.3f,\"nivelAgua\":%.3f,\"clima\":\"%s\",\"brilho\":%.3f},\n",
+    snprintf(buf, sizeof buf, "\"ambiente\":{\"hora\":%.2f,\"nevoa\":%.3f,\"nivelAgua\":%.3f,\"clima\":\"%s\",\"brilho\":%.3f,\"sombras\":%s},\n",
              m.ambiente.hora, m.ambiente.nevoa, m.ambiente.nivelAgua,
-             jsonEscape(m.ambiente.clima).c_str(), m.ambiente.brilho);
+             jsonEscape(m.ambiente.clima).c_str(), m.ambiente.brilho,
+             m.ambiente.sombras ? "true" : "false");
     s += buf;
     s += "\"chaoTextura\":\"" + jsonEscape(m.chaoTextura) + "\",";
     snprintf(buf, sizeof buf, "\"chaoTexturaRep\":%.2f,\n", m.chaoTexturaRep); s += buf;
@@ -191,7 +197,8 @@ inline std::string mapaParaJson(const MapData& m) {
         s += "\n{\"nome\":\"" + jsonEscape(a.nome) + "\",\"pos\":\"" +
              base64Encode((const uint8_t*)a.pos.data(), a.pos.size() * 4) + "\",\"norm\":\"" +
              base64Encode((const uint8_t*)a.norm.data(), a.norm.size() * 4) + "\",\"uv\":\"" +
-             base64Encode((const uint8_t*)a.uv.data(), a.uv.size() * 4) + "\",\"idx\":\"" +
+             base64Encode((const uint8_t*)a.uv.data(), a.uv.size() * 4) + "\",\"cor\":\"" +
+             base64Encode((const uint8_t*)a.cor.data(), a.cor.size() * 4) + "\",\"idx\":\"" +
              base64Encode((const uint8_t*)a.idx.data(), a.idx.size() * 4) + "\"}";
     }
     s += "],\n\"imagens\":[";
@@ -230,9 +237,27 @@ struct JsonReader {
         if (p < fim) p++;
         return r;
     }
-    double numero() { espacos(); char* e = nullptr; double v = strtod(p, &e); if (e) p = e; return v; }
-    bool booleano() { espacos(); if (fim - p >= 4 && strncmp(p, "true", 4) == 0) { p += 4; return true; }
-                      if (fim - p >= 5 && strncmp(p, "false", 5) == 0) p += 5; return false; }
+    // Sempre avanca pelo menos 1 caractere (arquivo corrompido nunca trava o leitor)
+    double numero() {
+        espacos(); if (p >= fim) return 0;
+        char* e = nullptr; double v = strtod(p, &e);
+        if (!e || e == p) { p++; return 0; }
+        if (e > fim) e = const_cast<char*>(fim);
+        p = e;
+        if (!std::isfinite(v)) v = 0;
+        return v;
+    }
+    // true quando o array terminou (consome o ']') ou o texto acabou
+    bool fimArray() { espacos(); if (p >= fim) return true; if (*p == ']') { p++; return true; } return false; }
+    // true quando o objeto terminou (consome o '}') ou o texto acabou
+    bool fimObjeto() { espacos(); if (p >= fim) return true; if (*p == '}') { p++; return true; } return false; }
+    bool booleano() {
+        espacos();
+        if (fim - p >= 4 && strncmp(p, "true", 4) == 0) { p += 4; return true; }
+        if (fim - p >= 5 && strncmp(p, "false", 5) == 0) { p += 5; return false; }
+        if (p < fim) p++;
+        return false;
+    }
     void pulaValor() {
         espacos(); if (p >= fim) return;
         if (*p == '"') { texto(); return; }
@@ -250,13 +275,67 @@ struct JsonReader {
     }
 };
 
+// Valida e corrige um mapa lido de arquivo, para um JSON corrompido ou de outra
+// versao nunca causar leitura fora dos limites nem NaN na cena.
+// Retorna false so se o terreno for irrecuperavel.
+inline bool sanearMapa(MapData& m) {
+    auto finito = [](float v, float padrao) { return std::isfinite(v) ? v : padrao; };
+    if (m.terrenoN < 3 || m.terrenoN > 513) return false;
+    if (!(m.terrenoTamanho >= 8.0f && m.terrenoTamanho <= 4096.0f)) return false;
+    if ((int)m.alturas.size() != m.terrenoN * m.terrenoN) return false;
+    for (auto& h : m.alturas) h = std::max(-200.0f, std::min(400.0f, finito(h, 0.0f)));
+    if (m.pinturaN < 16 || m.pinturaN > 2048) m.pinturaN = 256;
+    size_t esperado = (size_t)m.pinturaN * m.pinturaN * 4;
+    if (m.pintura.size() != esperado) {
+        m.pintura.assign(esperado, 255);
+        for (size_t i = 0; i < esperado; i += 4) { m.pintura[i] = 77; m.pintura[i+1] = 158; m.pintura[i+2] = 64; }
+    }
+    // assets: tamanhos coerentes e indices dentro do intervalo
+    for (auto& a : m.assets) {
+        size_t nv = a.pos.size() / 3;
+        a.pos.resize(nv * 3);
+        for (auto& v : a.pos) v = finito(v, 0.0f);
+        if (a.norm.size() != nv * 3) { a.norm.assign(nv * 3, 0.0f); for (size_t i = 0; i < nv; i++) a.norm[i*3+1] = 1.0f; }
+        if (a.uv.size() != nv * 2) a.uv.assign(nv * 2, 0.0f);
+        if (!a.cor.empty() && a.cor.size() != nv * 3) a.cor.clear();
+        std::vector<uint32_t> bom;
+        for (size_t t = 0; t + 2 < a.idx.size(); t += 3)
+            if (a.idx[t] < nv && a.idx[t+1] < nv && a.idx[t+2] < nv)
+                bom.insert(bom.end(), {a.idx[t], a.idx[t+1], a.idx[t+2]});
+        a.idx = std::move(bom);
+    }
+    std::vector<MapData::ImgTex> imgs;
+    for (auto& im : m.imagens)
+        if (im.w > 0 && im.h > 0 && im.w <= 4096 && im.h <= 4096 && im.rgba.size() == (size_t)im.w * im.h * 4)
+            imgs.push_back(std::move(im));
+    m.imagens = std::move(imgs);
+    int maiorId = 0;
+    for (auto& o : m.objetos) {
+        if (o.tipo == "asset" && (o.asset < 0 || o.asset >= (int)m.assets.size())) o.asset = -1;
+        o.pos = {finito(o.pos.x, 0), finito(o.pos.y, 0), finito(o.pos.z, 0)};
+        o.rot = {finito(o.rot.x, 0), finito(o.rot.y, 0), finito(o.rot.z, 0)};
+        auto esc = [&](float v) { return (std::isfinite(v) && std::fabs(v) > 0.001f) ? std::max(-100.0f, std::min(100.0f, v)) : 1.0f; };
+        o.escala = {esc(o.escala.x), esc(o.escala.y), esc(o.escala.z)};
+        o.texturaRep = std::max(0.05f, std::min(200.0f, finito(o.texturaRep, 1.0f)));
+        maiorId = std::max(maiorId, o.id);
+    }
+    if (m.proximoId <= maiorId) m.proximoId = maiorId + 1;
+    auto& e = m.ambiente;
+    e.hora = finito(e.hora, 10.5f); e.hora = e.hora - 24.0f * std::floor(e.hora / 24.0f);
+    e.nevoa = std::max(0.0f, std::min(1.0f, finito(e.nevoa, 0.25f)));
+    e.brilho = std::max(0.2f, std::min(3.0f, finito(e.brilho, 1.0f)));
+    e.nivelAgua = std::max(-50.0f, std::min(100.0f, finito(e.nivelAgua, 0.6f)));
+    m.chaoTexturaRep = std::max(0.05f, std::min(200.0f, finito(m.chaoTexturaRep, 18.0f)));
+    return true;
+}
+
 inline bool mapaDeJson(const std::string& s, MapData& m) {
     JsonReader r(s);
     if (!r.consome('{')) return false;
-    bool ok = false;
+    bool ok = false, fechado = false;
     while (r.p < r.fim) {
         r.espacos();
-        if (r.consome('}')) break;
+        if (r.consome('}')) { fechado = true; break; }
         std::string chave = r.texto();
         if (!r.consome(':')) break;
         if (chave == "nome") m.nome = r.texto();
@@ -267,28 +346,33 @@ inline bool mapaDeJson(const std::string& s, MapData& m) {
         else if (chave == "alturas") {
             m.alturas.clear();
             if (r.consome('[')) {
-                while (!r.consome(']')) { m.alturas.push_back((float)r.numero()); r.consome(','); }
+                while (!r.fimArray()) { m.alturas.push_back((float)r.numero()); r.consome(','); }
             }
         } else if (chave == "pintura") m.pintura = base64Decode(r.texto());
         else if (chave == "ambiente") {
             if (r.consome('{')) while (true) {
-                r.espacos(); if (r.consome('}')) break;
+                if (r.fimObjeto()) break;
+                const char* ini0 = r.p;
                 std::string k = r.texto(); r.consome(':');
+                if (r.p == ini0) { r.p++; continue; }
                 if (k == "hora") m.ambiente.hora = (float)r.numero();
                 else if (k == "nevoa") m.ambiente.nevoa = (float)r.numero();
                 else if (k == "nivelAgua") m.ambiente.nivelAgua = (float)r.numero();
                 else if (k == "clima") m.ambiente.clima = r.texto();
                 else if (k == "brilho") m.ambiente.brilho = (float)r.numero();
+                else if (k == "sombras") m.ambiente.sombras = r.booleano();
                 else r.pulaValor();
                 r.consome(',');
             }
         } else if (chave == "objetos") {
             m.objetos.clear();
-            if (r.consome('[')) while (!r.consome(']')) {
-                MapObject o;
+            if (r.consome('[')) while (!r.fimArray()) {
+                MapObject o; const char* iniObj = r.p;
                 if (r.consome('{')) while (true) {
-                    r.espacos(); if (r.consome('}')) break;
+                    if (r.fimObjeto()) break;
+                    const char* ini1 = r.p;
                     std::string k = r.texto(); r.consome(':');
+                    if (r.p == ini1) { r.p++; continue; }
                     auto vec3 = [&]() { Vec3 v; if (r.consome('[')) { v.x=(float)r.numero(); r.consome(','); v.y=(float)r.numero(); r.consome(','); v.z=(float)r.numero(); r.consome(']'); } return v; };
                     if (k == "id") o.id = (int)r.numero();
                     else if (k == "tipo") o.tipo = r.texto();
@@ -305,22 +389,26 @@ inline bool mapaDeJson(const std::string& s, MapData& m) {
                     else r.pulaValor();
                     r.consome(',');
                 }
+                if (r.p == iniObj) { r.p++; continue; }
                 m.objetos.push_back(o);
                 r.consome(',');
             }
         } else if (chave == "assets") {
             m.assets.clear();
-            if (r.consome('[')) while (!r.consome(']')) {
-                CustomMesh a;
+            if (r.consome('[')) while (!r.fimArray()) {
+                CustomMesh a; const char* iniAsset = r.p;
                 if (r.consome('{')) while (true) {
-                    r.espacos(); if (r.consome('}')) break;
+                    if (r.fimObjeto()) break;
+                    const char* ini2 = r.p;
                     std::string k = r.texto(); r.consome(':');
+                    if (r.p == ini2) { r.p++; continue; }
                     if (k == "nome") a.nome = r.texto();
-                    else if (k == "pos" || k == "norm" || k == "uv" || k == "idx") {
+                    else if (k == "pos" || k == "norm" || k == "uv" || k == "idx" || k == "cor") {
                         auto bytes = base64Decode(r.texto());
                         if (k == "idx") { a.idx.resize(bytes.size() / 4); memcpy(a.idx.data(), bytes.data(), a.idx.size() * 4); }
                         else {
-                            std::vector<float>& dst = (k == "pos") ? a.pos : (k == "norm") ? a.norm : a.uv;
+                            std::vector<float>& dst = (k == "pos") ? a.pos : (k == "norm") ? a.norm
+                                                     : (k == "cor") ? a.cor : a.uv;
                             dst.resize(bytes.size() / 4); memcpy(dst.data(), bytes.data(), dst.size() * 4);
                         }
                     } else r.pulaValor();
@@ -335,16 +423,19 @@ inline bool mapaDeJson(const std::string& s, MapData& m) {
                         a.mn.z = std::min(a.mn.z, a.pos[i+2]); a.mx.z = std::max(a.mx.z, a.pos[i+2]);
                     }
                 }
+                if (r.p == iniAsset) { r.p++; continue; }
                 m.assets.push_back(std::move(a));
                 r.consome(',');
             }
         } else if (chave == "imagens") {
             m.imagens.clear();
-            if (r.consome('[')) while (!r.consome(']')) {
-                MapData::ImgTex im;
+            if (r.consome('[')) while (!r.fimArray()) {
+                MapData::ImgTex im; const char* iniImg = r.p;
                 if (r.consome('{')) while (true) {
-                    r.espacos(); if (r.consome('}')) break;
+                    if (r.fimObjeto()) break;
+                    const char* ini3 = r.p;
                     std::string k = r.texto(); r.consome(':');
+                    if (r.p == ini3) { r.p++; continue; }
                     if (k == "nome") im.nome = r.texto();
                     else if (k == "w") im.w = (int)r.numero();
                     else if (k == "h") im.h = (int)r.numero();
@@ -352,6 +443,7 @@ inline bool mapaDeJson(const std::string& s, MapData& m) {
                     else r.pulaValor();
                     r.consome(',');
                 }
+                if (r.p == iniImg) { r.p++; continue; }
                 m.imagens.push_back(std::move(im));
                 r.consome(',');
             }
@@ -361,7 +453,8 @@ inline bool mapaDeJson(const std::string& s, MapData& m) {
         else r.pulaValor();
         r.consome(',');
     }
-    return ok && (int)m.alturas.size() == m.terrenoN * m.terrenoN;
+    if (!ok || !fechado) return false; // arquivo cortado no meio nao e aceito
+    return sanearMapa(m);
 }
 
 } // namespace mf

@@ -16,6 +16,29 @@ engines: terreno heightmap editável por pincel (estilo Unity
 Terrain / Unreal Landscape), pintura de materiais, água, objetos
 instanciados sobre o terreno.
 
+## Novidades da v1.2.0
+
+- **Sombras em tempo real** (mapa de sombras com suavização PCF) + luz hemisférica; botão
+  em Ambiente. Se o aparelho não suportar, o app segue sem sombras automaticamente.
+- **Água corrigida**: o plano da água estava com a face virada para baixo e nunca aparecia
+  vista de cima. O mapa novo agora nasce seco (água abaixo do chão).
+- **Grade com transparência de verdade** (antes aparecia como linhas brancas sólidas).
+- **Desfazer/refazer também para objetos** (adicionar, apagar, mover, girar, escalar,
+  duplicar, espalhar) e para mudança de resolução.
+- **Seleção que respeita a rotação** do objeto (caixa orientada, não alinhada aos eixos).
+- **Terreno**: abas Esculpir/Gerar; pincel de **Ruído**; **Erodir** (erosão térmica);
+  **Suavizar tudo**; **resolução 65 / 129 / 193** (a pintura sobe para 512).
+  O pincel só varre a área tocada (bem mais rápido).
+- **Exportar Lua com Terrain real do Roblox** (`Terrain:FillBlock`, materiais pela pintura,
+  água) e **Models de várias Parts** (árvore, casa, torre...) em vez de caixas.
+- **Exportar GLB** (Blender/Unity/Godot/Roblox, com cores e textura do terreno) e **OBJ**.
+- **Importador GLB reescrito**: lê hierarquia de nós, várias malhas, cores do material,
+  stride, índices 8/16/32 bits (antes falhava em arquivos comuns). Assets importados agora
+  mantêm cores. Simplificação por agrupamento de vértices (não abre buracos).
+- **Arquivos corrompidos** não travam mais o leitor de JSON; mapas são validados ao abrir.
+- Culling por frustum/distância e cache de uniforms (mais FPS com muitos objetos).
+- Grade de arrasto opcional (1 m) no modo Mover.
+
 ## Funções
 
 - **Renderizador OpenGL ES 3.0** — malhas com normais/UV/cor por
@@ -52,7 +75,7 @@ instanciados sobre o terreno.
   cerca, torre, ponte, barril, poste, spawn, luz, bloco): adicionar,
   selecionar tocando (raycast), mover arrastando sobre o terreno,
   girar, escalar uniforme/por eixo (0.5x/1x/2x/4x + campos),
-  duplicar, apagar. Gizmo de mover com setas X/Y/Z.
+  duplicar, apagar. Gizmo de mover com setas X/Y/Z (visual).
 - **Explorer + Propriedades** — lista de objetos e campos editáveis
   (nome, posição, rotação, escala, cor, textura), painéis
   recolhíveis, tudo em pt-BR e por toque.
@@ -128,6 +151,8 @@ g++ -std=c++17 -O2 -o /tmp/mapforge_tests tests/host_tests.cpp
 - GLB lê a primeira malha (sem animações/materiais PBR completos).
 - No Lua exportado, o terreno vira blocos aproximados e assets
   importados/texturas de imagem viram marcadores para substituir.
+- A v1.2.0 foi testada no PC com OpenGL ES por software (capturas e 76 checagens
+  automáticas), mas ainda precisa de teste no celular, principalmente as sombras.
 - A fonte da UI é bitmap própria (maiúsculas, sem acentos nos
   rótulos); Explorer/Propriedades são painéis recolhíveis, ainda
   não folhas deslizantes completas.

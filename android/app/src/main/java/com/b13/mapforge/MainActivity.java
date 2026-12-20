@@ -173,7 +173,8 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
                 byte[] dados = lerArquivo(arquivo);
                 String nome = arquivo.getName();
                 String mime = nome.endsWith(".png") ? "image/png"
-                        : nome.endsWith(".json") ? "application/json" : "text/plain";
+                        : nome.endsWith(".json") ? "application/json"
+                        : nome.endsWith(".glb") ? "model/gltf-binary" : "text/plain";
                 if (Build.VERSION.SDK_INT >= 29) {
                     ContentValues valores = new ContentValues();
                     valores.put(MediaStore.Downloads.DISPLAY_NAME, nome);

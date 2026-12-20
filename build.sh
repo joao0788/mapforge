@@ -50,7 +50,7 @@ echo "== Recursos e manifesto (aapt2) =="
   --manifest android/app/src/main/AndroidManifest.xml \
   -A android/app/src/main/assets \
   --min-sdk-version 24 --target-sdk-version 34 \
-  --version-code 3 --version-name 1.1.0 \
+  --version-code 4 --version-name 1.2.0 \
   -o "$OUT/base.apk" "$OUT/res.zip"
 
 echo "== Empacotando APK =="
@@ -68,7 +68,7 @@ if [ ! -f "$OUT/debug.keystore" ]; then
 fi
 "$BT/apksigner" sign --ks "$OUT/debug.keystore" \
   --ks-pass pass:android --key-pass pass:android \
-  --out "$OUT/mapforge-v1.1.0.apk" "$OUT/aligned.apk"
-"$BT/apksigner" verify "$OUT/mapforge-v1.1.0.apk"
-echo "APK pronto: $OUT/mapforge-v1.1.0.apk"
-ls -lh "$OUT/mapforge-v1.1.0.apk"
+  --out "$OUT/mapforge-v1.2.0.apk" "$OUT/aligned.apk"
+"$BT/apksigner" verify "$OUT/mapforge-v1.2.0.apk"
+echo "APK pronto: $OUT/mapforge-v1.2.0.apk"
+ls -lh "$OUT/mapforge-v1.2.0.apk"

@@ -149,7 +149,13 @@ private:
         return (rngEstado & 0xFFFFFF) / 16777216.0f;
     }
     // desfazer
-    struct Snapshot { std::vector<float> alturas; std::vector<uint8_t> pintura; float nivelAgua = 0.6f; };
+    struct Snapshot {
+        std::vector<float> alturas; std::vector<uint8_t> pintura; float nivelAgua = 0.6f;
+        int terrenoN = 65, pinturaN = 256; std::vector<MapObject> objetos;
+    };
+    int abaTerreno = 0;            // 0 esculpir, 1 gerar
+    bool snapGrade = false;        // arrastar objetos em passos de 1m
+    float snapPasso = 1.0f;
     std::vector<Snapshot> desfazerPilha;
     std::vector<Snapshot> refazerPilha;
     // caches GPU
@@ -206,6 +212,7 @@ private:
         terreno.mapa = &mapa;
         int n = mapa.terrenoN;
         mapa.alturas.assign(n * n, 0.0f);
+        mapa.ambiente.nivelAgua = -3.0f; // agua abaixo do chao plano: mapa novo nasce seco
         int pn = mapa.pinturaN;
         mapa.pintura.assign(pn * pn * 4, 255);
         terreno.preencherMaterial(indiceMaterial("grama"));
@@ -251,6 +258,7 @@ private:
     }
 
     void limparCaches() {
+        desfazerPilha.clear(); refazerPilha.clear();
         for (auto& kv : malhasAssets) kv.second.liberar();
         malhasAssets.clear();
         for (auto& kv : texImagens) glDeleteTextures(1, &kv.second);
@@ -262,16 +270,14 @@ private:
     void reconstruirTerreno() {
         int n = mapa.terrenoN;
         MeshData m;
+        m.vertices.reserve((size_t)n * n); m.indices.reserve((size_t)(n - 1) * (n - 1) * 6);
         float T = mapa.terrenoTamanho;
         for (int j = 0; j < n; j++)
             for (int i = 0; i < n; i++) {
                 float x = -T/2 + i * terreno.passo();
                 float z = -T/2 + j * terreno.passo();
                 float h = mapa.alturas[j * n + i];
-                float e = terreno.passo();
-                float hx = terreno.alturaEm(x + e, z) - terreno.alturaEm(x - e, z);
-                float hz = terreno.alturaEm(x, z + e) - terreno.alturaEm(x, z - e);
-                Vec3 nrm = Vec3{-hx, 2 * e, -hz}.normalized();
+                Vec3 nrm = terreno.normalGrade(i, j);
                 m.vertices.push_back({x, h, z, nrm.x, nrm.y, nrm.z,
                                       (x + T/2) / T, (z + T/2) / T, 1, 1, 1});
             }
@@ -321,7 +327,10 @@ private:
                     float v = i * 2 + 1 < a.uv.size() ? a.uv[i*2+1] : 0;
                     m.vertices.push_back({a.pos[i*3], a.pos[i*3+1], a.pos[i*3+2],
                                           a.norm[i*3], a.norm[i*3+1], a.norm[i*3+2],
-                                          u, v, 0.85f, 0.85f, 0.88f});
+                                          u, v,
+                                          a.cor.size() == nv * 3 ? a.cor[i*3] : 0.85f,
+                                          a.cor.size() == nv * 3 ? a.cor[i*3+1] : 0.85f,
+                                          a.cor.size() == nv * 3 ? a.cor[i*3+2] : 0.88f});
                 }
                 m.indices = a.idx;
                 malhasAssets[o.asset].enviar(m);
@@ -406,6 +415,38 @@ private:
         float aspecto = (float)rend.largura / std::max(1, rend.altura);
         Mat4 vp = Mat4::multiply(Mat4::perspective(55, aspecto, 0.3f, 900.0f),
                                  Mat4::lookAt(olho, alvoCamera(), {0,1,0}));
+        Frustum frustum; frustum.de(vp);
+        // objetos visiveis (frustum + distancia): usados na passada de sombra e na principal
+        struct Visivel { const MapObject* o; Mat4 modelo; const GpuMesh* malha; Vec3 mn, mx; };
+        std::vector<Visivel> visiveis;
+        visiveis.reserve(mapa.objetos.size());
+        for (auto& o : mapa.objetos) {
+            Vec3 mn, mx;
+            const GpuMesh& m = malhaDoObjeto(o, mn, mx);
+            Vec3 pos{o.pos.x, baseObjeto(o), o.pos.z};
+            Mat4 modelo = Mat4::compose(pos, o.rot, o.escala);
+            Vec3 centro = modelo.transformPoint((mn + mx) * 0.5f);
+            float esc = std::max({std::fabs(o.escala.x), std::fabs(o.escala.y), std::fabs(o.escala.z)});
+            float raio = (mx - mn).length() * 0.5f * esc;
+            bool selecionadoAgora = (o.id == selId);
+            if (!selecionadoAgora) {
+                if ((centro - olho).length() - raio > rend.amb.nevoaFim * 1.1f) continue; // sumiu na nevoa
+                if (!frustum.esferaVisivel(centro, raio)) continue;
+            }
+            visiveis.push_back({&o, modelo, &m, mn, mx});
+        }
+        // sombras em tempo real (so de dia; se o aparelho nao suportar, segue sem)
+        rend.sombraAtiva = false;
+        if (mapa.ambiente.sombras && rend.sombraOk && rend.amb.dirSol.y > 0.12f) {
+            rend.comecarSombra({0, 2, 0}, mapa.terrenoTamanho * 0.72f);
+            rend.desenharMalhaSombra(malhaTerreno, Mat4::identity());
+            for (auto& v : mapa.objetos) {
+                Vec3 mn, mx;
+                const GpuMesh& m = malhaDoObjeto(v, mn, mx);
+                rend.desenharMalhaSombra(m, Mat4::compose({v.pos.x, baseObjeto(v), v.pos.z}, v.rot, v.escala));
+            }
+            rend.terminarSombra();
+        }
         rend.comecarFrame(vp, olho);
         // terreno
         if (!mapa.chaoTextura.empty()) {
@@ -417,16 +458,13 @@ private:
         // grade do editor
         if (!modoPlay && ferramenta == Ferramenta::Mover) desenharGrade();
         // objetos
-        for (auto& o : mapa.objetos) {
-            Vec3 mn, mx;
-            const GpuMesh& m = malhaDoObjeto(o, mn, mx);
-            Vec3 pos{o.pos.x, baseObjeto(o), o.pos.z};
-            Mat4 modelo = Mat4::compose(pos, o.rot, o.escala);
+        for (auto& v : visiveis) {
+            const MapObject& o = *v.o;
             GLuint tex = texturaDe(o.textura);
             Color cor = o.usarCor ? o.cor : Color{1,1,1,1};
             float emissivo = (o.tipo == "luz" || o.textura == "neon" || o.textura == "lava") ? 0.55f : 0.0f;
-            rend.desenharMalha(m, modelo, tex, cor, o.texturaRep, emissivo);
-            if (o.id == selId && !modoPlay) desenharCaixaSelecao(o, mn, mx);
+            rend.desenharMalha(*v.malha, v.modelo, tex, cor, o.texturaRep, emissivo);
+            if (o.id == selId && !modoPlay) desenharCaixaSelecao(o, v.mn, v.mx);
         }
         rend.desenharAgua(mapa.terrenoTamanho, mapa.ambiente.nivelAgua);
         // pincel
@@ -587,36 +625,43 @@ private:
     }
 
     // ---------------- ações do editor ----------------
+    Snapshot tirarSnapshot() {
+        return {mapa.alturas, mapa.pintura, mapa.ambiente.nivelAgua, mapa.terrenoN, mapa.pinturaN, mapa.objetos};
+    }
+    void restaurarSnapshot(Snapshot& sn) {
+        mapa.terrenoN = sn.terrenoN; mapa.pinturaN = sn.pinturaN;
+        mapa.alturas = std::move(sn.alturas);
+        mapa.pintura = std::move(sn.pintura);
+        mapa.ambiente.nivelAgua = sn.nivelAgua;
+        mapa.objetos = std::move(sn.objetos);
+        if (!selecionado()) selId = -1;
+        terreno.alturasSujas = terreno.pinturaSuja = true;
+    }
+    // Desfazer cobre terreno, pintura, agua E objetos (adicionar/apagar/mover/girar/escalar)
     void empurrarDesfazer() {
         refazerPilha.clear();
-        desfazerPilha.push_back({mapa.alturas, mapa.pintura, mapa.ambiente.nivelAgua});
+        desfazerPilha.push_back(tirarSnapshot());
         if (desfazerPilha.size() > 24) desfazerPilha.erase(desfazerPilha.begin());
     }
     void desfazer() {
         if (desfazerPilha.empty()) { avisar("Nada para desfazer"); return; }
-        refazerPilha.push_back({mapa.alturas, mapa.pintura, mapa.ambiente.nivelAgua});
-        auto s = std::move(desfazerPilha.back());
+        refazerPilha.push_back(tirarSnapshot());
+        Snapshot sn = std::move(desfazerPilha.back());
         desfazerPilha.pop_back();
-        mapa.alturas = std::move(s.alturas);
-        mapa.pintura = std::move(s.pintura);
-        mapa.ambiente.nivelAgua = s.nivelAgua;
-        terreno.alturasSujas = terreno.pinturaSuja = true;
+        restaurarSnapshot(sn);
         avisar("Desfeito");
     }
-
     void refazer() {
         if (refazerPilha.empty()) { avisar("Nada para refazer"); return; }
-        desfazerPilha.push_back({mapa.alturas, mapa.pintura, mapa.ambiente.nivelAgua});
-        auto s = std::move(refazerPilha.back());
+        desfazerPilha.push_back(tirarSnapshot());
+        Snapshot sn = std::move(refazerPilha.back());
         refazerPilha.pop_back();
-        mapa.alturas = std::move(s.alturas);
-        mapa.pintura = std::move(s.pintura);
-        mapa.ambiente.nivelAgua = s.nivelAgua;
-        terreno.alturasSujas = terreno.pinturaSuja = true;
+        restaurarSnapshot(sn);
         avisar("Refeito");
     }
 
     void adicionarObjeto(const std::string& tipo, const std::string& nome, int asset = -1) {
+        empurrarDesfazer();
         MapObject o;
         o.id = mapa.proximoId++;
         o.tipo = tipo; o.nome = nome; o.asset = asset;
@@ -628,6 +673,15 @@ private:
         mapa.objetos.push_back(o);
         selId = o.id;
         ferramenta = Ferramenta::Mover;
+    }
+
+    // Troca a resolucao da grade (e da pintura) mantendo o relevo; desfazer volta ao tamanho antigo
+    void definirResolucao(int n) {
+        if (mapa.terrenoN == n) return;
+        empurrarDesfazer();
+        terreno.redimensionar(n);
+        terreno.redimensionarPintura(n <= 65 ? 256 : 512);
+        avisar("Terreno " + std::to_string(n) + "x" + std::to_string(n) + " (pintura " + std::to_string(mapa.pinturaN) + ")");
     }
 
     void gerarTerrenoPreset(int tipo) {
@@ -646,6 +700,7 @@ private:
         struct Opcao { const char* id; const char* nome; };
         const Opcao arvores[] = {{"arvore", "Arvore"}, {"pinheiro", "Pinheiro"}};
         const Opcao pedras[] = {{"pedra", "Pedra"}, {"cristal", "Cristal"}};
+        empurrarDesfazer();
         rngEstado = 987654321u + (uint32_t)(geradorSeed * 7919 + mapa.objetos.size() * 104729);
         float T = mapa.terrenoTamanho / 2 - 4;
         int colocados = 0, tentativas = 0;
@@ -696,6 +751,7 @@ private:
         return n;
     }
     void limparEspalhados() {
+        empurrarDesfazer();
         int antes = (int)mapa.objetos.size();
         mapa.objetos.erase(std::remove_if(mapa.objetos.begin(), mapa.objetos.end(),
             [](const MapObject& o){ return o.nome.rfind("Espalhado ", 0) == 0; }),
@@ -739,6 +795,13 @@ private:
         if (tipo == "json") {
             caminho = pastaArquivos + "/export/" + mapa.nome + ".mapforge.json";
             conteudo = mapaParaJson(mapa);
+        } else if (tipo == "glb") {
+            caminho = pastaArquivos + "/export/" + mapa.nome + ".glb";
+            auto bytes = exportarGlb(mapa);
+            conteudo.assign(bytes.begin(), bytes.end());
+        } else if (tipo == "obj") {
+            caminho = pastaArquivos + "/export/" + mapa.nome + ".obj";
+            conteudo = exportarObj(mapa);
         } else if (tipo == "lua") {
             caminho = pastaArquivos + "/export/" + mapa.nome + ".lua";
             conteudo = exportarLua(mapa);
@@ -1021,8 +1084,8 @@ private:
                      [this](float v){ pincelSuavidade = v; });
         y += 58;
         if (comForma) {
-            botaoAcao(x, y, cw/2 - 4, 40, "Circulo", [this]{ pincelForma = 0; }, pincelForma == 0, "circle");
-            botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 40, "Quadrado", [this]{ pincelForma = 1; }, pincelForma == 1, "square");
+            botaoAcao(x, y, cw/2 - 4, 40, "Circulo", [this]{ pincelForma = 0; }, pincelForma == 0, "focus-2");
+            botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 40, "Quadrado", [this]{ pincelForma = 1; }, pincelForma == 1, "box");
             y += 50;
         }
         return y;
@@ -1053,8 +1116,8 @@ private:
                 secao(x, y, cw, "OBJETO SELECIONADO"); y += 30;
                 rend.uiTexto(x, y, textoCaber(o->nome, cw, tema::tamanhoFonteTitulo()),
                              tema::tamanhoFonteTitulo(), tema::texto()); y += 36;
-                botaoAcao(x, y, cw/2 - 4, 42, "Girar -15", [this]{ if (auto* s2 = selecionado()) s2->rot.y -= 15; }, false, "rotate-3d");
-                botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 42, "Girar +15", [this]{ if (auto* s2 = selecionado()) s2->rot.y += 15; }, false, "rotate-3d");
+                botaoAcao(x, y, cw/2 - 4, 42, "Girar -15", [this]{ empurrarDesfazer(); if (auto* s2 = selecionado()) s2->rot.y -= 15; }, false, "rotate-3d");
+                botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 42, "Girar +15", [this]{ empurrarDesfazer(); if (auto* s2 = selecionado()) s2->rot.y += 15; }, false, "rotate-3d");
                 y += 54;
                 secao(x, y, cw, "ESCALA RAPIDA"); y += 30;
                 const float escalas[] = {0.5f, 1.0f, 2.0f, 4.0f};
@@ -1062,7 +1125,7 @@ private:
                     char buf[16]; snprintf(buf, sizeof buf, "%.1fx", escalas[i]);
                     float bw = (cw - 18) / 4;
                     botaoAcao(x + i * (bw + 6), y, bw, 40, buf,
-                              [this, e = escalas[i]]{ if (auto* s2 = selecionado()) s2->escala = {e, e, e}; });
+                              [this, e = escalas[i]]{ empurrarDesfazer(); if (auto* s2 = selecionado()) s2->escala = {e, e, e}; });
                 }
                 y += 54;
                 botaoAcao(x, y, cw/2 - 4, 42, "Duplicar", [this]{ duplicarSelecionado(); }, false, "copy");
@@ -1073,7 +1136,9 @@ private:
                 rotuloCaber(x, y, cw, "Toque num objeto do mapa ou da lista"); y += 22;
                 rotuloCaber(x, y, cw, "Explorer a direita."); y += 40;
             }
-            botaoAcao(x, y, cw, 42, "Desfazer terreno/pintura", [this]{ desfazer(); }, false, "arrow-back-up");
+            botaoAcao(x, y, cw/2 - 4, 42, "Desfazer", [this]{ desfazer(); }, false, "arrow-back-up");
+            botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 42, snapGrade ? "Grade: 1m" : "Grade: livre",
+                      [this]{ snapGrade = !snapGrade; }, snapGrade, "grid-dots");
         } else if (ferramenta == Ferramenta::Pintar) {
             botaoAcao(x, y, cw/2 - 4, 42, "Material", [this]{ modoCaminho = false; }, !modoCaminho, "brush");
             botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 42, "Caminho", [this]{
@@ -1097,43 +1162,70 @@ private:
             }, false, "paint");
             botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 42, "Desfazer", [this]{ desfazer(); }, false, "arrow-back-up");
         } else if (ferramenta == Ferramenta::Esculpir) {
-            secao(x, y, cw, "GERADOR DE TERRENO"); y += 30;
-            const char* presets[] = {"Ilha", "Montanhas", "Vale", "Planicie"};
-            const char* presetIcones[] = {"world", "mountain", "waves", "leaf"};
-            for (int i = 0; i < 4; i++) {
-                botaoAcao(x + (i % 2) * (cw/2 + 4), y + (i / 2) * 50, cw/2 - 4, 42,
-                          presets[i], [this, i]{ gerarTerrenoPreset(i); }, false, presetIcones[i]);
-            }
-            y += 104;
-            char seedBuf[64];
-            snprintf(seedBuf, sizeof seedBuf, "Seed atual: %d (muda a cada geracao)", geradorSeed);
-            rotuloCaber(x, y, cw, seedBuf); y += 30;
-            secao(x, y, cw, "ESCULPIR"); y += 30;
-            const char* modos[] = {"Levantar", "Abaixar", "Suavizar", "Achatar", "Plato"};
-            const char* iconesModo[] = {"arrow-up", "arrow-down", "waves", "minus", "stairs"};
-            for (int i = 0; i < 5; i++) {
-                float bw = (cw - 12) / 3;
-                botaoAcao(x + (i % 3) * (bw + 6), y + (i / 3) * 50, bw, 42, modos[i],
-                          [this, i]{ modoEsculpir = i; }, modoEsculpir == i, iconesModo[i]);
-            }
-            y += 104;
-            rotuloCaber(x, y, cw, "Arraste sobre o terreno para esculpir."); y += 28;
-            y = controlesPincel(x, y, cw, true);
-            campoNumero(x, y, cw, "Nivel da agua", mapa.ambiente.nivelAgua, 0.4f,
-                        [this](float v){ mapa.ambiente.nivelAgua = clampf(v, -6, 20); });
+            botaoAcao(x, y, cw/2 - 4, 40, "Esculpir", [this]{ abaTerreno = 0; }, abaTerreno == 0, "mountain");
+            botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 40, "Gerar", [this]{ abaTerreno = 1; }, abaTerreno == 1, "world");
             y += 50;
-            botaoAcao(x, y, cw/2 - 4, 42, "Desfazer", [this]{ desfazer(); }, false, "arrow-back-up");
-            botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 42, "Zerar terreno", [this]{
-                empurrarDesfazer();
-                std::fill(mapa.alturas.begin(), mapa.alturas.end(), 0.0f);
-                terreno.alturasSujas = true;
-            }, false, "eraser");
+            if (abaTerreno == 0) {
+                secao(x, y, cw, "ESCULPIR"); y += 30;
+                const char* modos[] = {"Levantar", "Abaixar", "Suavizar", "Achatar", "Plato", "Ruido"};
+                const char* iconesModo[] = {"arrow-up", "arrow-down", "droplet", "eraser", "stairs", "texture"};
+                for (int i = 0; i < 6; i++) {
+                    float bw = (cw - 12) / 3;
+                    botaoAcao(x + (i % 3) * (bw + 6), y + (i / 3) * 50, bw, 42, modos[i],
+                              [this, i]{ modoEsculpir = i; }, modoEsculpir == i, iconesModo[i]);
+                }
+                y += 104;
+                rotuloCaber(x, y, cw, "Arraste sobre o terreno para esculpir."); y += 28;
+                y = controlesPincel(x, y, cw, true);
+                campoNumero(x, y, cw, "Nivel da agua", mapa.ambiente.nivelAgua, 0.4f,
+                            [this](float v){ mapa.ambiente.nivelAgua = clampf(v, -6, 20); });
+                y += 50;
+                botaoAcao(x, y, cw, 42, "Desfazer", [this]{ desfazer(); }, false, "arrow-back-up");
+            } else {
+                secao(x, y, cw, "GERADOR DE TERRENO"); y += 30;
+                const char* presets[] = {"Ilha", "Montanhas", "Vale", "Planicie"};
+                const char* presetIcones[] = {"world", "mountain", "droplet", "seedling"};
+                for (int i = 0; i < 4; i++) {
+                    botaoAcao(x + (i % 2) * (cw/2 + 4), y + (i / 2) * 50, cw/2 - 4, 42,
+                              presets[i], [this, i]{ gerarTerrenoPreset(i); }, false, presetIcones[i]);
+                }
+                y += 104;
+                char seedBuf[64];
+                snprintf(seedBuf, sizeof seedBuf, "Seed atual: %d (muda a cada geracao)", geradorSeed);
+                rotuloCaber(x, y, cw, seedBuf); y += 30;
+                secao(x, y, cw, "FERRAMENTAS DO TERRENO"); y += 30;
+                botaoAcao(x, y, cw/2 - 4, 42, "Erodir", [this]{
+                    empurrarDesfazer(); terreno.erodir(60, 32.0f, 0.6f); avisar("Erosao aplicada: encostas naturais");
+                }, false, "mountain-filled");
+                botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 42, "Suavizar tudo", [this]{
+                    empurrarDesfazer(); terreno.suavizarTudo(2, 0.7f); avisar("Terreno suavizado");
+                }, false, "droplet");
+                y += 54;
+                char resBuf[64];
+                snprintf(resBuf, sizeof resBuf, "RESOLUCAO DO TERRENO (%d)", mapa.terrenoN);
+                secao(x, y, cw, resBuf); y += 30;
+                const int resolucoes[] = {65, 129, 193};
+                const char* resNomes[] = {"65 Normal", "129 Alta", "193 Ultra"};
+                for (int i = 0; i < 3; i++) {
+                    float bw = (cw - 12) / 3;
+                    int n = resolucoes[i];
+                    botaoAcao(x + i * (bw + 6), y, bw, 42, resNomes[i], [this, n]{ definirResolucao(n); },
+                              mapa.terrenoN == n);
+                }
+                y += 54;
+                botaoAcao(x, y, cw/2 - 4, 42, "Desfazer", [this]{ desfazer(); }, false, "arrow-back-up");
+                botaoAcao(x + cw/2 + 4, y, cw/2 - 4, 42, "Zerar terreno", [this]{
+                    empurrarDesfazer();
+                    std::fill(mapa.alturas.begin(), mapa.alturas.end(), 0.0f);
+                    terreno.alturasSujas = true;
+                }, false, "eraser");
+            }
         } else if (ferramenta == Ferramenta::Objetos) {
             secao(x, y, cw, "ESPALHAR NA NATUREZA"); y += 30;
             const char* scatterNomes[] = {"Arvores", "Pinheiros", "Pedras", "Misto"};
             for (int i = 0; i < 4; i++) {
                 botaoAcao(x + (i % 2) * (cw/2 + 4), y + (i / 2) * 50, cw/2 - 4, 42,
-                          scatterNomes[i], [this, i]{ espalharObjetos(i); }, false, "trees");
+                          scatterNomes[i], [this, i]{ espalharObjetos(i); }, false, "tree");
             }
             y += 104;
             char buf[32];
@@ -1190,8 +1282,10 @@ private:
             ajusteSlider(x, y, cw, "BRILHO", buf, (mapa.ambiente.brilho - 0.4f) / 1.4f,
                          [this](float v){ mapa.ambiente.brilho = 0.4f + v * 1.4f; });
             y += 66;
-            campoNumero(x, y, cw, "Nivel da agua", mapa.ambiente.nivelAgua, 0.4f,
-                        [this](float v){ mapa.ambiente.nivelAgua = clampf(v, -6, 20); });
+            botaoAcao(x, y, cw, 42,
+                      !rend.sombraOk ? "Sombras: indisponivel" : (mapa.ambiente.sombras ? "Sombras: ligadas" : "Sombras: desligadas"),
+                      [this]{ if (rend.sombraOk) mapa.ambiente.sombras = !mapa.ambiente.sombras; },
+                      rend.sombraOk && mapa.ambiente.sombras, "sun");
         }
     }
 
@@ -1339,20 +1433,24 @@ private:
     }
 
     void desenharMenuExportar(float W, float H) {
-        float w = std::min(480.0f, W - 60), h = std::min(370.0f, H - 60);
+        float w = std::min(520.0f, W - 60), h = std::min(560.0f, H - 40);
         float x = (W - w) / 2, y = (H - h) / 2;
         painelBase(x, y, w, h, "Exportar mapa");
-        float cx = x + 18, cy = y + 52, cw = w - 36;
-        rotulo(cx, cy, "Pacote completo (.json): terreno, pintura,"); cy += 20;
-        rotulo(cx, cy, "objetos, assets, texturas e ambiente."); cy += 28;
-        botaoAcao(cx, cy, cw, 42, "Exportar pacote completo", [this]{ exportar("json"); menuExportar = false; }, false, "package");
-        cy += 54;
-        rotulo(cx, cy, "Script Lua: recria o mapa no Roblox"); cy += 20;
-        rotulo(cx, cy, "Studio / Rustudio (assets viram marcadores)."); cy += 28;
-        botaoAcao(cx, cy, cw, 42, "Exportar script Lua", [this]{ exportar("lua"); menuExportar = false; }, false, "file-export");
-        cy += 54;
-        botaoAcao(cx, cy, cw, 42, "Foto do mapa (PNG)", [this]{ exportar("png"); menuExportar = false; }, false, "camera");
-        cy += 54;
+        float cx = x + 18, cy = y + 50, cw = w - 36;
+        rotuloCaber(cx, cy, cw, "Pacote .json: reabre no MAPFORGE (tudo incluso)."); cy += 22;
+        botaoAcao(cx, cy, cw, 40, "Exportar pacote completo", [this]{ exportar("json"); menuExportar = false; }, false, "package");
+        cy += 50;
+        rotuloCaber(cx, cy, cw, "Roblox Studio/Rustudio: Terrain real + modelos."); cy += 22;
+        botaoAcao(cx, cy, cw, 40, "Exportar script Lua", [this]{ exportar("lua"); menuExportar = false; }, false, "file-export");
+        cy += 50;
+        rotuloCaber(cx, cy, cw, "GLB: Blender, Unity, Godot, Roblox (com cores)."); cy += 22;
+        botaoAcao(cx, cy, cw, 40, "Exportar modelo 3D (.glb)", [this]{ exportar("glb"); menuExportar = false; }, false, "cube");
+        cy += 50;
+        rotuloCaber(cx, cy, cw, "OBJ: cena inteira com cor por vertice."); cy += 22;
+        botaoAcao(cx, cy, cw, 40, "Exportar modelo 3D (.obj)", [this]{ exportar("obj"); menuExportar = false; }, false, "cube");
+        cy += 50;
+        botaoAcao(cx, cy, cw, 40, "Foto do mapa (PNG)", [this]{ exportar("png"); menuExportar = false; }, false, "camera");
+        cy += 50;
         botaoAcao(cx, cy, cw, 38, "Fechar", [this]{ menuExportar = false; });
     }
 
@@ -1362,9 +1460,7 @@ private:
         painelBase(x, y, w, h, "Meus mapas");
         float cx = x + 18, cy = y + 52, cw = w - 36;
         botaoAcao(cx, cy, cw/2 - 4, 40, "Novo mapa", [this]{
-            mapa = MapData(); terreno.mapa = &mapa;
-            terreno.inicializarPadrao(); mapaExemplo();
-            selId = -1; limparCaches(); menuMapas = false;
+            mapaLimpo(); limparCaches(); menuMapas = false;
         }, false, "plus");
         botaoAcao(cx + cw/2 + 4, cy, cw/2 - 4, 40, "Renomear", [this]{
             if (plat.pedirTexto) plat.pedirTexto(1, "Nome do mapa", mapa.nome);
@@ -1500,6 +1596,7 @@ private:
 
     void duplicarSelecionado() {
         auto* o = selecionado(); if (!o) return;
+        empurrarDesfazer(); o = selecionado();
         MapObject copia = *o;
         copia.id = mapa.proximoId++;
         copia.nome = o->nome + " copia";
@@ -1508,6 +1605,7 @@ private:
         selId = copia.id;
     }
     void apagarSelecionado() {
+        empurrarDesfazer();
         mapa.objetos.erase(std::remove_if(mapa.objetos.begin(), mapa.objetos.end(),
             [this](const MapObject& o){ return o.id == selId; }), mapa.objetos.end());
         selId = -1;
@@ -1621,6 +1719,7 @@ private:
             if (id >= 0) {
                 selId = id;
                 if (terreno.raycast(r, ponto)) {
+                    empurrarDesfazer();
                     arrastandoObjeto = id;
                     auto* o = selecionado();
                     arrastoOffset = {o->pos.x - ponto.x, 0, o->pos.z - ponto.z};
@@ -1652,8 +1751,10 @@ private:
                 for (auto& o : mapa.objetos)
                     if (o.id == arrastandoObjeto) {
                         float T = mapa.terrenoTamanho / 2 - 1;
-                        o.pos.x = clampf(ponto.x + arrastoOffset.x, -T, T);
-                        o.pos.z = clampf(ponto.z + arrastoOffset.z, -T, T);
+                        float nx = ponto.x + arrastoOffset.x, nz = ponto.z + arrastoOffset.z;
+                        if (snapGrade) { nx = std::round(nx / snapPasso) * snapPasso; nz = std::round(nz / snapPasso) * snapPasso; }
+                        o.pos.x = clampf(nx, -T, T);
+                        o.pos.z = clampf(nz, -T, T);
                     }
             }
             return;
@@ -1671,6 +1772,7 @@ private:
                                   pincelForma, pincelSuavidade);
             mapa.chaoTextura.clear();
         } else if (ferramenta == Ferramenta::Esculpir) {
+            terreno.ruidoSeed = geradorSeed;
             float alvo = terreno.alturaEm(ponto.x, ponto.z);
             terreno.esculpir(ponto.x, ponto.z, pincelRaio,
                              pincelForca * (modoEsculpir <= 1 ? 1.6f : 1.0f),
@@ -1686,11 +1788,9 @@ private:
             Vec3 mn, mx;
             malhaDoObjeto(o, mn, mx);
             Vec3 pos{o.pos.x, baseObjeto(o), o.pos.z};
-            Vec3 lo{pos.x + mn.x * o.escala.x, pos.y + mn.y * o.escala.y, pos.z + mn.z * o.escala.z};
-            Vec3 hi{pos.x + mx.x * o.escala.x, pos.y + mx.y * o.escala.y, pos.z + mx.z * o.escala.z};
-            // expande um pouco para facilitar o toque
-            lo = lo - Vec3{0.6f, 0.6f, 0.6f}; hi = hi + Vec3{0.6f, 0.6f, 0.6f};
-            float d = rayAabb(r, lo, hi);
+            Mat4 modelo = Mat4::compose(pos, o.rot, o.escala);
+            // caixa no espaco do objeto (respeita rotacao e escala), com folga para o toque
+            float d = rayCaixaOrientada(r, modelo, mn - Vec3{0.4f, 0.4f, 0.4f}, mx + Vec3{0.4f, 0.4f, 0.4f});
             if (d >= 0 && d < melhorDist) { melhorDist = d; melhor = o.id; }
         }
         return melhor;
